@@ -1,0 +1,10 @@
+[submodule "sw/riscv-tests"]
+	path = sw/riscv-tests
+	url = https://github.com/riscv-software-src/riscv-tests.git
+[submodule "sw/coremark"]
+	path = sw/coremark
+	url = https://github.com/eembc/coremark.git
+[submodule "ip/sram22_sky130_macros"]
+	path = ip/sram22_sky130_macros
+	url = https://github.com/ucb-substrate/sram22_sky130_macros.git
+	shallow = true

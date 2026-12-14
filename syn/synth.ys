@@ -1,0 +1,31 @@
+# Yosys synthesis of the Quetzal core to the sky130_fd_sc_hd standard cells.
+# `make syn` fills in the @...@ placeholders and runs this from build/syn/.
+
+# --- read & elaborate -------------------------------------------------------
+read_liberty -lib @LIBERTY@
+@READ_MACROS@
+@READ_RTL@
+hierarchy -check -top @TOP@
+
+# --- generic synthesis --------------------------------------------------------
+synth -flatten -top @TOP@
+opt -purge
+
+# --- technology mapping -------------------------------------------------------
+dfflibmap -liberty @LIBERTY@
+abc -D @CLOCK_PERIOD_PS@ -liberty @LIBERTY@
+opt_clean -purge
+
+# Tie-off constants and buffer direct input->output connections so the netlist
+# is ready for place & route.
+setundef -zero
+hilomap -singleton -hicell sky130_fd_sc_hd__conb_1 HI -locell sky130_fd_sc_hd__conb_1 LO
+splitnets
+opt_clean -purge
+insbuf -buf sky130_fd_sc_hd__buf_2 A X
+
+# --- reports & outputs --------------------------------------------------------
+check
+tee -o area.rpt stat @STAT_LIBS@
+write_verilog -noattr -noexpr -nohex -nodec @TOP@.netlist.v
+write_json @TOP@.netlist.json
