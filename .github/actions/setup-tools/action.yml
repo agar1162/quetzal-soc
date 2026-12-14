@@ -1,0 +1,86 @@
+# Installs the tools the Makefile expects, at the versions used locally:
+# Verilator (built from source, cached), the xPack RISC-V GCC in tools/, and
+# a .venv with yowasp-yosys and ciel. With `pdk: true` it also fetches the
+# sky130_fd_sc_hd library into pdk/ (cached).
+name: Set up Quetzal tools
+description: Verilator, RISC-V GCC, Python venv and (optionally) the sky130 PDK
+
+inputs:
+  pdk:
+    description: Also fetch the sky130 PDK (needed for synthesis)
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends \
+          git help2man perl make autoconf g++ flex bison ccache bc \
+          libfl2 libfl-dev zlib1g zlib1g-dev liblz4-dev libgoogle-perftools-dev numactl
+
+    - name: Cache Verilator
+      id: cache-verilator
+      uses: actions/cache@v4
+      with:
+        path: ~/verilator
+        key: verilator-${{ env.VERILATOR_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Build Verilator
+      if: steps.cache-verilator.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        git clone --depth 1 --branch "$VERILATOR_VERSION" https://github.com/verilator/verilator.git /tmp/verilator-src
+        cd /tmp/verilator-src
+        autoconf
+        ./configure --prefix="$HOME/verilator"
+        make -j"$(nproc)"
+        make install
+
+    - name: Add Verilator to PATH
+      shell: bash
+      run: |
+        echo "$HOME/verilator/bin" >> "$GITHUB_PATH"
+        "$HOME/verilator/bin/verilator" --version
+
+    - name: Cache RISC-V toolchain
+      id: cache-gcc
+      uses: actions/cache@v4
+      with:
+        path: tools
+        key: xpack-riscv-none-elf-gcc-${{ env.XPACK_GCC_VERSION }}-linux-x64
+
+    - name: Download RISC-V toolchain
+      if: steps.cache-gcc.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p tools
+        curl -fsSL "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v${XPACK_GCC_VERSION}/xpack-riscv-none-elf-gcc-${XPACK_GCC_VERSION}-linux-x64.tar.gz" \
+          | tar -xz -C tools
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+
+    - name: Python venv
+      shell: bash
+      run: |
+        python -m venv .venv
+        if [ "${{ inputs.pdk }}" = "true" ]; then .venv/bin/pip install --quiet $PY_PACKAGES; fi
+
+    - name: Cache sky130 PDK
+      if: inputs.pdk == 'true'
+      id: cache-pdk
+      uses: actions/cache@v4
+      with:
+        path: pdk
+        key: sky130-${{ env.SKY130_VERSION }}-fd_sc_hd
+
+    - name: Download sky130 PDK
+      if: inputs.pdk == 'true' && steps.cache-pdk.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        .venv/bin/ciel enable --pdk-family sky130 --pdk-root "$PWD/pdk" \
+          -l sky130_fd_sc_hd "$SKY130_VERSION"

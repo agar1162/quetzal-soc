@@ -108,10 +108,18 @@ Timing uses the cycle counter, with a nominal 1 MHz clock:
 
 ## CI
 
-`.github/workflows/main.yml` runs on every push to `main` and every pull
-request: lint, `make test`, `make bench` and `make syn`, then `make report`,
-which writes `build/report/summary.md` and `metrics.json`. The summary
-(ISA pass rate and cycles, DMIPS/MHz, CoreMark/MHz, area, cells, flip-flops,
-with the change from the last green run on `main`) appears on the run's
-Summary page, and the report and logs are kept as the `quetzal-report`
-artifact. Run `make report` locally after the other targets for the same table.
+Two GitHub Actions workflows share their tool setup
+(`.github/actions/setup-tools`):
+
+- **CI** (`.github/workflows/main.yml`) runs on every push to `main` and every
+  pull request: `make lint`, `make build-sim`, `make test`. Any failure fails
+  the run.
+- **Performance** (`.github/workflows/perf.yml`) runs only when started by
+  hand: Actions tab, "Performance", "Run workflow", then pick a branch. It runs
+  `make bench` and `make syn`, then `make report`, and shows DMIPS/MHz,
+  CoreMark/MHz, area, cells and flip-flops on the run's Summary page, with the
+  change from the last successful Performance run on `main`. You can set the
+  CoreMark iterations, clock period and corner when starting it. It fails only
+  if a benchmark breaks or synthesis fails, not if the numbers get worse.
+
+Run `make report` locally after the other targets for the same table.

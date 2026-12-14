@@ -1,7 +1,6 @@
-# Quetzal CI: lint, ISA tests, Dhrystone + CoreMark, sky130 synthesis, and a
-# performance report on the run's Summary page (compared with the last
-# successful run on main). The numbers are also kept as the `quetzal-report`
-# artifact.
+# Correctness checks, on every push to main and every pull request:
+# lint, build the Verilator model, run the rv32ui ISA tests.
+# Performance (benchmarks + synthesis) is in perf.yml and runs on demand.
 name: CI
 
 on:
@@ -12,7 +11,6 @@ on:
 
 permissions:
   contents: read
-  actions: read   # to download main's metrics for comparison
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -21,163 +19,45 @@ concurrency:
 env:
   VERILATOR_VERSION: v5.050
   XPACK_GCC_VERSION: 15.2.0-1
-  SKY130_VERSION: 18519922fbe66f4bb44388c662ab9bb1daa19f53
-  # Pinned to what the repo's .venv uses locally.
-  PY_PACKAGES: ciel==3.3.0 yowasp-yosys==0.71.0.0.post1285
   # The Makefile adds Homebrew's include/lib dirs when `brew` exists; the
   # Linux runners have Linuxbrew, which we don't want mixed in.
   MAKEFLAGS: BREW_PREFIX=
 
 jobs:
-  ci:
-    name: Test, benchmark and synthesize
+  check:
+    name: Lint, build, ISA tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      # ---------------------------------------------------------------- tools
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            git help2man perl make autoconf g++ flex bison ccache bc \
-            libfl2 libfl-dev zlib1g zlib1g-dev liblz4-dev libgoogle-perftools-dev numactl
+      - uses: ./.github/actions/setup-tools
 
-      - name: Cache Verilator
-        id: cache-verilator
-        uses: actions/cache@v4
-        with:
-          path: ~/verilator
-          key: verilator-${{ env.VERILATOR_VERSION }}-ubuntu-24.04
-
-      - name: Build Verilator ${{ env.VERILATOR_VERSION }}
-        if: steps.cache-verilator.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch "$VERILATOR_VERSION" https://github.com/verilator/verilator.git /tmp/verilator-src
-          cd /tmp/verilator-src
-          autoconf
-          ./configure --prefix="$HOME/verilator"
-          make -j"$(nproc)"
-          make install
-
-      - name: Add Verilator to PATH
-        run: |
-          echo "$HOME/verilator/bin" >> "$GITHUB_PATH"
-          "$HOME/verilator/bin/verilator" --version
-
-      - name: Cache RISC-V toolchain
-        id: cache-gcc
-        uses: actions/cache@v4
-        with:
-          path: tools
-          key: xpack-riscv-none-elf-gcc-${{ env.XPACK_GCC_VERSION }}-linux-x64
-
-      - name: Download RISC-V toolchain
-        if: steps.cache-gcc.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p tools
-          curl -fsSL "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v${XPACK_GCC_VERSION}/xpack-riscv-none-elf-gcc-${XPACK_GCC_VERSION}-linux-x64.tar.gz" \
-            | tar -xz -C tools
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Python venv (Yosys, ciel)
-        run: |
-          python -m venv .venv
-          .venv/bin/pip install --quiet $PY_PACKAGES
-
-      - name: Cache sky130 PDK
-        id: cache-pdk
-        uses: actions/cache@v4
-        with:
-          path: pdk
-          key: sky130-${{ env.SKY130_VERSION }}-fd_sc_hd
-
-      - name: Download sky130 PDK
-        if: steps.cache-pdk.outputs.cache-hit != 'true'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          .venv/bin/ciel enable --pdk-family sky130 --pdk-root "$PWD/pdk" \
-            -l sky130_fd_sc_hd "$SKY130_VERSION"
-
-      # ------------------------------------------------------------- checks
       - name: Lint
-        id: lint
-        continue-on-error: true
         run: make lint
 
       - name: Build simulator
-        id: build
         run: make build-sim
 
       - name: ISA tests (rv32ui)
-        id: test
-        continue-on-error: true
         run: make test
 
-      - name: Benchmarks (Dhrystone, CoreMark)
-        id: bench
-        continue-on-error: true
-        run: make bench
-
-      - name: Synthesis (sky130_fd_sc_hd)
-        id: syn
-        continue-on-error: true
-        run: make syn
-
-      # -------------------------------------------------------------- report
-      - name: Fetch main's metrics for comparison
+      - name: Test summary
         if: always()
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow main.yml --branch main \
-                     --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-          if [ -n "$run_id" ]; then
-            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n quetzal-report -D baseline
+          make report > /dev/null || true
+          if [ -f build/report/summary.md ]; then
+            # Only the ISA part matters here; perf.yml reports the rest.
+            awk '/ISA tests \(rv32ui\)/ {print "**" $0 "**\n"} /<details>/,/<\/details>/' \
+              build/report/summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Performance report
-        if: always()
-        run: |
-          make report REPORT_ARGS="--commit $GITHUB_SHA --baseline baseline/report/metrics.json"
-          cat build/report/summary.md >> "$GITHUB_STEP_SUMMARY"
-          {
-            echo ""
-            echo "| Step | Outcome |"
-            echo "|---|---|"
-            echo "| Lint | ${{ steps.lint.outcome }} |"
-            echo "| Build simulator | ${{ steps.build.outcome }} |"
-            echo "| ISA tests | ${{ steps.test.outcome }} |"
-            echo "| Benchmarks | ${{ steps.bench.outcome }} |"
-            echo "| Synthesis | ${{ steps.syn.outcome }} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload report and logs
-        if: always()
+      - name: Upload test logs
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: quetzal-report
-          path: |
-            build/report/
-            build/sim/logs/
-            build/syn/area.rpt
-            build/syn/yosys.log
-          if-no-files-found: warn
-
-      - name: Fail if tests, benchmarks or synthesis failed
-        if: always()
-        run: |
-          failed=0
-          for s in "build:${{ steps.build.outcome }}" "test:${{ steps.test.outcome }}" \
-                   "bench:${{ steps.bench.outcome }}" "syn:${{ steps.syn.outcome }}"; do
-            if [ "${s#*:}" != "success" ]; then echo "::error::${s%%:*} ${s#*:}"; failed=1; fi
-          done
-          exit $failed
+          name: isa-test-logs
+          path: build/sim/logs/
+          if-no-files-found: ignore

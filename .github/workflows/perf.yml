@@ -1,0 +1,117 @@
+# Performance report, run by hand: Actions tab -> "Performance" -> Run workflow
+# (pick a branch). Runs Dhrystone, CoreMark and sky130 synthesis, and shows
+# DMIPS/MHz, CoreMark/MHz, area and cell counts on the run's Summary page,
+# compared with the last successful Performance run on main. The numbers are
+# kept as the `quetzal-perf` artifact.
+name: Performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      coremark_iters:
+        description: CoreMark iterations (10 has a known-good checksum)
+        default: "10"
+      clock_period_ns:
+        description: Synthesis target clock period (ns)
+        default: "10"
+      corner:
+        description: Liberty corner for synthesis
+        type: choice
+        default: tt_025C_1v80
+        options: [tt_025C_1v80, ss_100C_1v60, ff_n40C_1v95]
+
+permissions:
+  contents: read
+  actions: read   # to download main's metrics for comparison
+
+env:
+  VERILATOR_VERSION: v5.050
+  XPACK_GCC_VERSION: 15.2.0-1
+  SKY130_VERSION: 18519922fbe66f4bb44388c662ab9bb1daa19f53
+  PY_PACKAGES: ciel==3.3.0 yowasp-yosys==0.71.0.0.post1285
+  GITHUB_TOKEN: ${{ github.token }}   # ciel's GitHub downloads
+  MAKEFLAGS: BREW_PREFIX=
+
+jobs:
+  perf:
+    name: Benchmarks and synthesis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: ./.github/actions/setup-tools
+        with:
+          pdk: "true"
+
+      - name: Benchmarks (Dhrystone, CoreMark)
+        id: bench
+        continue-on-error: true
+        run: make bench COREMARK_ITERS=${{ inputs.coremark_iters }}
+
+      - name: Synthesis (sky130_fd_sc_hd)
+        id: syn
+        continue-on-error: true
+        run: make syn CLOCK_PERIOD_NS=${{ inputs.clock_period_ns }} CORNER=${{ inputs.corner }}
+
+      - name: Fetch main's metrics for comparison
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow perf.yml --branch main \
+                     --status success --limit 5 --json databaseId \
+                     --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)][0].databaseId // empty")
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n quetzal-perf -D baseline
+          else
+            echo "No earlier successful run on main to compare with."
+          fi
+
+      - name: Performance report
+        if: always()
+        run: |
+          make report REPORT_ARGS="--commit $GITHUB_SHA --baseline baseline/report/metrics.json"
+          {
+            cat build/report/summary.md
+            echo ""
+            echo "Settings: branch \`$GITHUB_REF_NAME\`, CoreMark iterations ${{ inputs.coremark_iters }}," \
+                 "clock ${{ inputs.clock_period_ns }} ns, corner ${{ inputs.corner }}."
+            echo ""
+            echo "Steps: benchmarks **${{ steps.bench.outcome }}**, synthesis **${{ steps.syn.outcome }}**."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quetzal-perf
+          path: |
+            build/report/
+            build/sim/logs/
+            build/syn/area.rpt
+            build/syn/yosys.log
+          if-no-files-found: warn
+
+      # A slower or bigger design is not a failure; a broken benchmark or
+      # synthesis run is.
+      - name: Fail if a benchmark or synthesis broke
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          m = json.load(open("build/report/metrics.json"))
+          bad = []
+          for b in ("dhrystone", "coremark"):
+              if m[b]["status"] != "pass":
+                  bad.append(f"{b}: {m[b]['status']}")
+          if m["coremark"].get("crc_ok") is False:
+              bad.append(f"coremark: wrong checksum {m['coremark']['crcfinal']}")
+          if m["synthesis"]["status"] != "ok":
+              bad.append("synthesis: no area report")
+          for b in bad:
+              print(f"::error::{b}")
+          sys.exit(1 if bad else 0)
+          PY
