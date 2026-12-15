@@ -39,7 +39,10 @@ include $(ROOT)/sw/sw.mk
 # ---------------------------------------------------------------------------
 # Simulation (Verilator)
 # ---------------------------------------------------------------------------
-SIM_DIR    := $(BUILD)/sim
+# BP_ENTRIES=<n> overrides the branch predictor size (0 = none); each size
+# gets its own simulator build.
+BP_ENTRIES ?=
+SIM_DIR    := $(BUILD)/sim$(if $(BP_ENTRIES),-bp$(BP_ENTRIES))
 SIM_BIN    := $(SIM_DIR)/obj_dir/V$(TB_TOP)
 PROG       ?= hello
 MAX_CYCLES ?= 100000000
@@ -53,6 +56,7 @@ VERILATOR_FLAGS := --binary --timing --timescale 1ns/1ps -j 0 --trace-fst \
                    $(if $(BREW_PREFIX),-CFLAGS -I$(BREW_PREFIX)/include -LDFLAGS -L$(BREW_PREFIX)/lib) \
                    -Wall -Wno-fatal -Wno-DECLFILENAME \
                    --x-assign unique --x-initial unique \
+                   $(if $(BP_ENTRIES),-GBP_ENTRIES=$(BP_ENTRIES)) \
                    --top-module $(TB_TOP) -Mdir $(SIM_DIR)/obj_dir
 
 # +verilator+rand+reset+2 starts every flop at a random value, so missing

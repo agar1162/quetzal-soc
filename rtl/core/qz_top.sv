@@ -16,7 +16,8 @@
 module qz_top
     import qz_pkg::*;
 #(
-    parameter logic [31:0] RESET_PC = 32'h8000_0000
+    parameter logic [31:0] RESET_PC   = 32'h8000_0000,
+    parameter int          BP_ENTRIES = 16      // branch predictor size, 0 = none
 ) (
     input  logic                       clk,
     input  logic                       rst_n,     // active-low
@@ -61,7 +62,7 @@ module qz_top
     logic        dcache_re;
     logic        stall;
 
-    qz_core #(.RESET_PC(RESET_PC)) u_core (
+    qz_core #(.RESET_PC(RESET_PC), .BP_ENTRIES(BP_ENTRIES)) u_core (
         .clk, .reset,
         .icache_addr, .icache_re, .icache_dout,
         .dcache_addr, .dcache_re, .dcache_we, .dcache_din, .dcache_dout,

@@ -12,7 +12,9 @@
 //   +trace=<file.fst>  dump waveforms
 `timescale 1ns/1ps
 
-module tb_top;
+module tb_top #(
+    parameter int BP_ENTRIES = 16    // override with make ... BP_ENTRIES=<n>
+);
     import qz_pkg::*;
 
     localparam logic [31:0] MEM_BASE     = 32'h8000_0000;
@@ -40,7 +42,7 @@ module tb_top;
     logic                          mmio_re, mmio_we;
     logic [3:0]                    mmio_wstrb;
 
-    qz_top #(.RESET_PC(MEM_BASE)) u_dut (
+    qz_top #(.RESET_PC(MEM_BASE), .BP_ENTRIES(BP_ENTRIES)) u_dut (
         .clk, .rst_n,
         .mem_req_valid, .mem_req_ready, .mem_req_rw, .mem_req_addr, .mem_req_tag,
         .mem_req_data_valid, .mem_req_data_ready, .mem_req_data_bits, .mem_req_data_mask,
@@ -71,7 +73,29 @@ module tb_top;
     assign unused_re = mmio_re;
 
     // ------------------------------------------------------------ run control
+    // Performance counters, from the core's EX stage (an instruction leaves
+    // EX in every cycle the pipeline is not stalled).
+    longint instret, ctis, taken, mispredicts;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            instret <= 0; ctis <= 0; taken <= 0; mispredicts <= 0;
+        end else if (!u_dut.stall) begin
+            if (u_dut.u_core.ex_valid)     instret     <= instret + 1;
+            if (u_dut.u_core.ex_valid && u_dut.u_core.is_cti) begin
+                ctis  <= ctis + 1;
+                if (u_dut.u_core.actual_taken) taken <= taken + 1;
+            end
+            if (u_dut.u_core.mispredict)   mispredicts <= mispredicts + 1;
+        end
+    end
+
+    function automatic void print_stats();
+        $display("[tb] stats: instret %0d  CPI %.3f  branches+jumps %0d (taken %0d)  mispredicts %0d  (BP_ENTRIES=%0d)",
+                 instret, real'(cycle + 1) / real'(instret > 0 ? instret : 1), ctis, taken, mispredicts, BP_ENTRIES);
+    endfunction
+
     task automatic finish_tohost(logic [31:0] value);
+        print_stats();
         if (value == 32'd1) begin
             $display("[tb] PASS after %0d cycles", cycle + 64'd1);
             $finish;

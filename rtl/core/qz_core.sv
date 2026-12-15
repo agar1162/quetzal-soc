@@ -5,13 +5,18 @@
 //         decision, and the data-cache request for loads/stores.
 //   WB  - load data returns; result written to the register file.
 //
-// Taken branches and jumps resolve in EX; the instruction fetched behind them
-// is replaced with a NOP. Everything advances only when !stall (a cache is
-// busy).
+// Branch prediction (BP_ENTRIES > 0): a direct-mapped branch target buffer
+// with a 2-bit saturating counter per entry is looked up with the PC being
+// fetched; on a predicted-taken hit, fetch continues at the stored target.
+// Branches and jumps resolve in EX; on a misprediction the instruction
+// fetched behind them is replaced with a NOP and fetch is redirected. With
+// BP_ENTRIES = 0 every branch/jump is predicted not taken.
+// Everything advances only when !stall (a cache is busy).
 module qz_core
     import qz_pkg::*;
 #(
-    parameter logic [31:0] RESET_PC = 32'h8000_0000
+    parameter logic [31:0] RESET_PC   = 32'h8000_0000,
+    parameter int          BP_ENTRIES = 16          // 0 = no predictor; else a power of 2
 ) (
     input  logic        clk,
     input  logic        reset,       // synchronous, active-high
@@ -41,18 +46,26 @@ module qz_core
     assign icache_addr = pc;
     assign icache_re   = !stall;
 
+    // Prediction for the PC being fetched.
+    logic        pred_taken;
+    logic [31:0] pred_target;
+
     // ================================================================ EX
     // Pipeline state between stages (written when !stall).
     logic [31:0] ex_pc;
+    logic        ex_pred_taken;
+    logic [31:0] ex_pred_target;
     logic [31:0] wb_pc, wb_inst, wb_alu_out;
     logic        wb_reg_wen, wb_kill_next;
     wb_sel_e     wb_sel;
     logic [31:0] wb_data;
 
     // Instruction in EX. While stalled, EX shows the WB instruction (the core
-    // issues nothing while stalled, so this is harmless). After a taken
-    // branch or jump, the next instruction is squashed.
+    // issues nothing while stalled, so this is harmless). After a
+    // misprediction, the next instruction is squashed.
     logic [31:0] ex_inst;
+    logic        ex_valid;
+    assign ex_valid = !wb_kill_next;
     always_comb begin
         if (stall)             ex_inst = wb_inst;
         else if (wb_kill_next) ex_inst = INSTR_NOP;
@@ -135,7 +148,65 @@ module qz_core
         .out (alu_out)
     );
 
-    assign pc_next = (pc_sel || branch_taken) ? alu_out : pc + 32'd4;
+    // Resolve: compare what happened with what was predicted at fetch.
+    logic is_cti, actual_taken, mispredict;
+    assign is_cti       = is_branch || pc_sel;
+    assign actual_taken = pc_sel || branch_taken;
+    assign mispredict   = ex_valid && ((actual_taken != ex_pred_taken) ||
+                                       (actual_taken && alu_out != ex_pred_target));
+
+    always_comb begin
+        if (mispredict)      pc_next = actual_taken ? alu_out : ex_pc + 32'd4;
+        else if (pred_taken) pc_next = pred_target;
+        else                 pc_next = pc + 32'd4;
+    end
+
+    // Branch target buffer + 2-bit counters, trained by every branch and
+    // jump as it leaves EX.
+    if (BP_ENTRIES > 0) begin : g_bp
+        localparam int IDX = $clog2(BP_ENTRIES);
+        localparam int TAG = 30 - IDX;
+
+        logic            valid  [BP_ENTRIES];
+        logic [TAG-1:0]  tag    [BP_ENTRIES];
+        logic [31:2]     target [BP_ENTRIES];
+        logic [1:0]      ctr    [BP_ENTRIES];   // >= 2'b10 predicts taken
+
+        logic [IDX-1:0] f_idx, u_idx;
+        assign f_idx = pc[2 +: IDX];
+        assign u_idx = ex_pc[2 +: IDX];
+
+        logic hit;
+        assign hit         = valid[f_idx] && tag[f_idx] == pc[31 -: TAG];
+        assign pred_taken  = hit && ctr[f_idx][1];
+        assign pred_target = {target[f_idx], 2'b00};
+
+        logic u_hit;
+        assign u_hit = valid[u_idx] && tag[u_idx] == ex_pc[31 -: TAG];
+
+        always_ff @(posedge clk) begin
+            if (reset) begin
+                valid <= '{default: 1'b0};
+            end else if (!stall && ex_valid && is_cti) begin
+                if (u_hit) begin
+                    if (actual_taken) begin
+                        target[u_idx] <= alu_out[31:2];
+                        if (ctr[u_idx] != 2'b11) ctr[u_idx] <= ctr[u_idx] + 2'd1;
+                    end else if (ctr[u_idx] != 2'b00) begin
+                        ctr[u_idx] <= ctr[u_idx] - 2'd1;
+                    end
+                end else if (actual_taken) begin     // allocate on taken
+                    valid[u_idx]  <= 1'b1;
+                    tag[u_idx]    <= ex_pc[31 -: TAG];
+                    target[u_idx] <= alu_out[31:2];
+                    ctr[u_idx]    <= 2'b10;
+                end
+            end
+        end
+    end else begin : g_no_bp
+        assign pred_taken  = 1'b0;
+        assign pred_target = '0;
+    end
 
     // Data-cache request. Issued once, in the cycle the instruction leaves
     // EX: while stalled, EX shows the WB instruction, and re-issuing that
@@ -163,7 +234,9 @@ module qz_core
     // ================================================================ EX -> WB
     always_ff @(posedge clk) begin
         if (reset) begin
-            ex_pc        <= '0;
+            ex_pc          <= '0;
+            ex_pred_taken  <= 1'b0;
+            ex_pred_target <= '0;
             wb_pc        <= '0;
             wb_inst      <= '0;
             wb_alu_out   <= '0;
@@ -171,13 +244,15 @@ module qz_core
             wb_reg_wen   <= 1'b0;
             wb_kill_next <= 1'b0;
         end else if (!stall) begin
-            ex_pc        <= pc;
+            ex_pc          <= pc;
+            ex_pred_taken  <= pred_taken;
+            ex_pred_target <= pred_target;
             wb_pc        <= ex_pc;
             wb_inst      <= ex_inst;
             wb_alu_out   <= alu_out;
             wb_sel       <= ex_wb_sel;
             wb_reg_wen   <= reg_wen;
-            wb_kill_next <= pc_sel || branch_taken;
+            wb_kill_next <= mispredict;
         end
     end
 
