@@ -35,26 +35,29 @@ make help                   # everything else
 Add RTL files to `rtl/filelist.f`. Add your own programs as
 `sw/programs/<name>/*.c` and run them with `make sim PROG=<name>`.
 
-## Core interface (`tb/tb_top.sv`)
+## Design
 
-```systemverilog
-module quetzal_core #(parameter logic [31:0] RESET_PC = 32'h8000_0000) (
-    input  logic        clk,
-    input  logic        rst_n,       // active-low
-    output logic [31:0] imem_addr,
-    input  logic [31:0] imem_rdata,  // same-cycle (combinational) read
-    output logic [31:0] dmem_addr,
-    output logic        dmem_re,
-    output logic        dmem_we,     // store commits on the rising edge
-    output logic [3:0]  dmem_wstrb,
-    output logic [31:0] dmem_wdata,
-    input  logic [31:0] dmem_rdata   // same-cycle (combinational) read
-);
+`qz_top` (`rtl/core/qz_top.sv`) is the SoC the testbench drives:
+
+```
+             +-- u_icache --+
+  u_core ----+              +-- u_arbiter <--> main memory (128-bit, 4-beat bursts)
+             +-- u_dcache --+
+             +-- mmio_* port (0x1xxx_xxxx: TOHOST, console, cycle counter; uncached)
 ```
 
-Memory returns the whole aligned word (`addr[1:0]` is ignored), so the core
-shifts and sign-extends sub-word loads and places sub-word store data and
-strobes itself.
+| File | What |
+|---|---|
+| `qz_pkg.sv` | Opcodes, funct3 codes, ALU ops, memory bus widths |
+| `qz_core.sv` | 3-stage pipeline (IF, EX, WB): forwarding from WB, branches resolved in EX, stalls on cache misses |
+| `qz_control.sv` | Instruction decoder and ALU-op decoder |
+| `qz_imm_gen.sv`, `qz_alu.sv`, `qz_regfile.sv` | Immediates, ALU, 32 x 32 register file |
+| `qz_store_align.sv`, `qz_load_ext.sv` | Sub-word store placement and load extension |
+| `qz_cache.sv` | Direct-mapped, 4 KiB, 64-byte lines, write-through / no-write-allocate (Sram22 macros) |
+| `qz_arbiter.sv` | Shares main memory between the caches (icache first) |
+
+The testbench's main memory, `tb/tb_ext_mem.sv`, implements the EECS 151
+`ExtMemModel` protocol cycle for cycle.
 
 ## SRAM macros
 

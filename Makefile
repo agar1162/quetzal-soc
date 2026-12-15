@@ -22,10 +22,10 @@ PYTHON       ?= $(ROOT)/.venv/bin/python3
 # ---------------------------------------------------------------------------
 # Design
 # ---------------------------------------------------------------------------
-TOP       := quetzal_core
+TOP       := qz_top
 TB_TOP    := tb_top
 RTL_SRCS  := $(addprefix $(ROOT)/,$(shell grep -Ev '^[[:space:]]*(\#|//|$$)' $(ROOT)/rtl/filelist.f))
-TB_SRCS   := $(ROOT)/tb/tb_top.sv
+TB_SRCS   := $(ROOT)/tb/tb_ext_mem.sv $(ROOT)/tb/tb_top.sv
 
 # Hard macros (SRAMs): rtl/macros.f lists them by name. Simulation compiles
 # their Verilog models; synthesis reads their .lib files as black boxes.
@@ -39,10 +39,13 @@ include $(ROOT)/sw/sw.mk
 # ---------------------------------------------------------------------------
 # Simulation (Verilator)
 # ---------------------------------------------------------------------------
-SIM_DIR    := $(BUILD)/sim
+# BP_ENTRIES=<n> overrides the branch predictor size (0 = none); each size
+# gets its own simulator build.
+BP_ENTRIES ?=
+SIM_DIR    := $(BUILD)/sim$(if $(BP_ENTRIES),-bp$(BP_ENTRIES))
 SIM_BIN    := $(SIM_DIR)/obj_dir/V$(TB_TOP)
 PROG       ?= hello
-MAX_CYCLES ?= 10000000
+MAX_CYCLES ?= 100000000
 TEST_MAX_CYCLES ?= 100000
 SEED       ?= 1
 
@@ -53,6 +56,7 @@ VERILATOR_FLAGS := --binary --timing --timescale 1ns/1ps -j 0 --trace-fst \
                    $(if $(BREW_PREFIX),-CFLAGS -I$(BREW_PREFIX)/include -LDFLAGS -L$(BREW_PREFIX)/lib) \
                    -Wall -Wno-fatal -Wno-DECLFILENAME \
                    --x-assign unique --x-initial unique \
+                   $(if $(BP_ENTRIES),-GBP_ENTRIES=$(BP_ENTRIES)) \
                    --top-module $(TB_TOP) -Mdir $(SIM_DIR)/obj_dir
 
 # +verilator+rand+reset+2 starts every flop at a random value, so missing

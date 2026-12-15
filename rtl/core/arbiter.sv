@@ -1,5 +1,0 @@
-module arbiter (
-    
-);
-
-endmodule
