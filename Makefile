@@ -75,6 +75,29 @@ sim: $(SIM_BIN) $(SW_BUILD)/$(PROG).hex $(SW_BUILD)/$(PROG).dump
 	$(SIM_BIN) +hex=$(SW_BUILD)/$(PROG).hex +max_cycles=$(MAX_CYCLES) $(SIM_RUN_ARGS) \
 	  $(if $(WAVES),+trace=$(SIM_DIR)/$(PROG).fst) $(SIM_ARGS)
 
+# Switching activity for power analysis: run ACTIVITY_PROG on a simulator
+# built with SAIF tracing, which records how often every signal toggled.
+# `make sta` then uses the measured activity instead of a guess.
+ACTIVITY_PROG ?= coremark
+ACT_DIR       := $(BUILD)/activity$(if $(BP_ENTRIES),-bp$(BP_ENTRIES))
+ACT_SIM_BIN   := $(ACT_DIR)/obj_dir/V$(TB_TOP)
+SAIF          := $(ACT_DIR)/$(ACTIVITY_PROG).saif
+
+$(ACT_SIM_BIN): $(RTL_SRCS) $(TB_SRCS) $(SIM_MODELS) $(VLT_FILE) $(ROOT)/rtl/filelist.f $(ROOT)/rtl/macros.f
+	@mkdir -p $(ACT_DIR)
+	$(VERILATOR) $(subst -Mdir $(SIM_DIR)/obj_dir,-Mdir $(ACT_DIR)/obj_dir,$(subst --trace-fst,--trace-saif,$(VERILATOR_FLAGS))) \
+	  $(VLT_FILE) $(SIM_MODELS) $(RTL_SRCS) $(TB_SRCS)
+
+.PHONY: activity
+activity: $(ACT_SIM_BIN) $(SW_BUILD)/$(ACTIVITY_PROG).hex
+	@echo "Recording switching activity of $(ACTIVITY_PROG)..."
+	@set -o pipefail; $(ACT_SIM_BIN) +hex=$(SW_BUILD)/$(ACTIVITY_PROG).hex +max_cycles=$(MAX_CYCLES) $(SIM_RUN_ARGS) \
+	  +trace=$(SAIF) > $(ACT_DIR)/$(ACTIVITY_PROG).log 2>&1 || \
+	  { tail -20 $(ACT_DIR)/$(ACTIVITY_PROG).log; exit 1; }
+	@grep -E '\[tb\] (PASS|FAIL|TIMEOUT|stats)' $(ACT_DIR)/$(ACTIVITY_PROG).log | sed 's/^/  /'
+	@grep -q '\[tb\] PASS' $(ACT_DIR)/$(ACTIVITY_PROG).log || { echo "$(ACTIVITY_PROG) did not pass"; rm -f $(SAIF); exit 1; }
+	@echo "  SAIF:      $(SAIF)"
+
 .PHONY: test
 test: $(SIM_BIN) $(addprefix $(SW_BUILD)/,$(addsuffix .hex,$(ISA_PROGS)) $(addsuffix .dump,$(ISA_PROGS)))
 	@mkdir -p $(SIM_DIR)/logs
@@ -151,13 +174,24 @@ syn:
 STA            ?= $(shell command -v sta 2>/dev/null || echo $(HOME)/opensta/bin/sta)
 POWER_ACTIVITY ?= 0.1
 
+# With a SAIF from `make activity` (CoreMark by default), power uses the
+# measured toggle rates; without one, every input toggles at POWER_ACTIVITY.
 .PHONY: sta
 sta:
 	@test -f $(NETLIST) || { echo "No netlist at $(NETLIST): run 'make syn' first."; exit 1; }
 	@test -x $(STA) || { echo "OpenSTA not found ($(STA)); see .github/scripts/build-opensta.sh"; exit 1; }
-	@echo "Timing and power of $(TOP) ($(CORNER), $(CLOCK_PERIOD_NS) ns, activity $(POWER_ACTIVITY))..."
+	@rm -f $(SYN_DIR)/activity.tcl $(SYN_DIR)/activity_stats.txt
+	@if [ -f $(SAIF) ]; then \
+	  echo "Annotating measured activity from $(SAIF)..."; \
+	  $(PYTHON) -I $(ROOT)/sw/scripts/saif_activity.py --saif $(SAIF) --netlist $(NETLIST) \
+	    --scope tb_top/u_dut --clock tb_top/clk --out $(SYN_DIR)/activity.tcl \
+	    --stats $(SYN_DIR)/activity_stats.txt && \
+	  echo "program $(ACTIVITY_PROG)" >> $(SYN_DIR)/activity_stats.txt; \
+	else echo "No $(SAIF) (run 'make activity'): power uses a vectorless estimate."; fi
+	@echo "Timing and power of $(TOP) ($(CORNER), $(CLOCK_PERIOD_NS) ns)..."
 	@cd $(SYN_DIR) && LIBERTY='$(LIBERTY)' MACRO_LIBS='$(MACRO_LIBS)' NETLIST='$(NETLIST)' TOP='$(TOP)' \
 	  CLOCK_PERIOD_NS='$(CLOCK_PERIOD_NS)' ACTIVITY='$(POWER_ACTIVITY)' \
+	  ACTIVITY_TCL='$(if $(wildcard $(SAIF)),$(SYN_DIR)/activity.tcl)' \
 	  $(STA) -no_init -no_splash -exit $(ROOT)/syn/sta.tcl > sta.log 2>&1 || \
 	  { echo "OpenSTA failed, see $(SYN_DIR)/sta.log:"; tail -20 sta.log; exit 1; }
 	@cat $(SYN_DIR)/sta_metrics.txt | sed 's/^/  /'
@@ -191,7 +225,8 @@ help:
 	@echo "  make report                 summarize test, benchmark and synthesis results (build/report/)"
 	@echo "  make lint                   Verilator -Wall lint of the RTL"
 	@echo "  make syn                    synthesize to sky130_fd_sc_hd (CLOCK_PERIOD_NS=$(CLOCK_PERIOD_NS), CORNER=$(CORNER))"
-	@echo "  make sta                    timing and power of the synthesized netlist (OpenSTA, POWER_ACTIVITY=$(POWER_ACTIVITY))"
+	@echo "  make activity               record switching activity of ACTIVITY_PROG=$(ACTIVITY_PROG) (SAIF) for make sta"
+	@echo "  make sta                    timing and power of the synthesized netlist (OpenSTA)"
 	@echo "  make sw                     build every program (ELF, hex, disassembly) into build/sw/"
 	@echo "  make clean                  remove build/"
 	@echo ""

@@ -137,9 +137,16 @@ def sta(syn_dir):
             out[key] = round(float(raw[key]), 4)
         except (KeyError, ValueError):
             pass
-    for key in ("critical_start", "critical_end"):
+    for key in ("critical_start", "critical_end", "activity_source"):
         if key in raw:
             out[key] = raw[key].strip()
+    act = read(Path(syn_dir) / "activity_stats.txt")
+    if act and out.get("activity_source") == "simulation":
+        stats = dict(line.split(" ", 1) for line in act.splitlines() if " " in line)
+        out["activity_program"] = stats.get("program", "?").strip()
+        for key in ("cycles", "flops", "flops_annotated"):
+            if stats.get(key, "").strip().isdigit():
+                out[f"activity_{key}"] = int(stats[key])
     period, wns = out.get("clock_period_ns"), out.get("wns_ns")
     if period and wns is not None:
         out["timing_met"] = wns >= 0
@@ -264,8 +271,16 @@ def summary_md(m, base):
         if p:
             mw = lambda v: None if v is None else round(v * 1e3, 3)
             e, be = m["energy"], b.get("energy", {})
-            lines += [f"## Power and energy (at {t.get('clock_period_ns', '?')} ns, "
-                      f"input activity {t.get('activity', '?')})", "",
+            if t.get("activity_source") == "simulation":
+                fl, fa = t.get("activity_flops"), t.get("activity_flops_annotated")
+                cov = f", {fa:,} of {fl:,} flip-flops ({100 * fa / fl:.1f}%)" if fl and fa else ""
+                how = (f"switching activity measured in RTL simulation of "
+                       f"{t.get('activity_program', '?')} ({fmt(t.get('activity_cycles'))} cycles{cov})")
+            else:
+                how = (f"vectorless estimate, input activity {t.get('activity', '?')}: "
+                       f"no simulation activity was found")
+            lines += [f"## Power and energy (at {t.get('clock_period_ns', '?')} ns)", "",
+                      f"Power uses {how}.", "",
                       "| Metric | Value |", "|---|---|"]
             row("Total power (mW)", mw(p["total"]), mw(bp.get("total")), True)
             row("  internal (mW)", mw(p["internal"]), mw(bp.get("internal")), True)
@@ -299,10 +314,10 @@ def summary_md(m, base):
               "figures are per-MHz figures. CoreMark runs too briefly in simulation to be a "
               "valid published score. Area excludes routing; it is the Yosys cell-area sum. "
               "Timing and power are from OpenSTA on the synthesized netlist with an ideal clock "
-              "and no wires, so they are optimistic. Power is vectorless (the stated input "
-              "activity is propagated through the logic, not measured in simulation); energy "
-              "figures multiply it by the benchmarks' cycle counts. Use them to compare commits, "
-              "not as silicon numbers."]
+              "and no wires, so they are optimistic (no clock-tree or wire power). Power uses "
+              "the toggle rates of each RTL signal measured while CoreMark runs, applied to the "
+              "netlist cells that drive them; energy figures multiply it by the benchmarks' "
+              "cycle counts. Good for comparing commits, not a silicon measurement."]
     return "\n".join(lines) + "\n"
 
 

@@ -21,7 +21,7 @@ on:
         default: tt_025C_1v80
         options: [tt_025C_1v80, ss_100C_1v60, ff_n40C_1v95]
       power_activity:
-        description: Switching activity assumed at the inputs for power (0-1)
+        description: Fallback switching activity (0-1), used only if the CoreMark activity run fails
         default: "0.1"
 
 permissions:
@@ -56,6 +56,11 @@ jobs:
         id: bench
         continue-on-error: true
         run: make bench COREMARK_ITERS=${{ inputs.coremark_iters }}
+
+      - name: Switching activity (CoreMark, SAIF)
+        id: activity
+        continue-on-error: true
+        run: make activity COREMARK_ITERS=${{ inputs.coremark_iters }}
 
       - name: Synthesis (sky130_fd_sc_hd)
         id: syn
@@ -95,8 +100,8 @@ jobs:
                  "clock ${{ inputs.clock_period_ns }} ns, corner ${{ inputs.corner }}," \
                  "power input activity ${{ inputs.power_activity }}."
             echo ""
-            echo "Steps: benchmarks **${{ steps.bench.outcome }}**, synthesis **${{ steps.syn.outcome }}**," \
-                 "timing/power **${{ steps.sta.outcome }}**."
+            echo "Steps: benchmarks **${{ steps.bench.outcome }}**, activity **${{ steps.activity.outcome }}**," \
+                 "synthesis **${{ steps.syn.outcome }}**, timing/power **${{ steps.sta.outcome }}**."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload report and logs
@@ -112,6 +117,8 @@ jobs:
             build/syn/timing.rpt
             build/syn/power.rpt
             build/syn/sta.log
+            build/syn/activity_stats.txt
+            build/activity/*.log
           if-no-files-found: warn
 
       # A slower, bigger or hungrier design (even negative slack) is not a
@@ -132,6 +139,8 @@ jobs:
               bad.append("synthesis: no area report")
           elif m["sta"]["status"] != "ok":
               bad.append(f"timing/power: {m['sta']['status']} (see build/syn/sta.log)")
+          elif m["sta"].get("activity_source") != "simulation":
+              bad.append("power: no simulation activity, so the energy numbers are only a guess")
           for b in bad:
               print(f"::error::{b}")
           sys.exit(1 if bad else 0)

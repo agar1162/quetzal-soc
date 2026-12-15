@@ -5,12 +5,15 @@
 #   MACRO_LIBS       space-separated Liberty files of the SRAM macros
 #   NETLIST, TOP     the Yosys netlist and its top module
 #   CLOCK_PERIOD_NS  target clock period
-#   ACTIVITY         switching activity assumed at the inputs (0..1)
+#   ACTIVITY         switching activity assumed where nothing is measured
+#   ACTIVITY_TCL     optional: measured activity from an RTL simulation
+#                    (saif_activity.py output), applied per driving pin
 #
 # There is no placement, clock tree or wiring here: the clock is ideal and
-# wire load is ignored, so timing is optimistic. Power is vectorless: the
-# input activity is propagated through the logic instead of being taken
-# from a simulation. Treat both as estimates for comparing commits.
+# wire load is ignored, so timing is optimistic. With ACTIVITY_TCL, power
+# uses the toggle rates measured in simulation on almost every flip-flop
+# and propagates them through the logic in between; without it, power is
+# vectorless (ACTIVITY at every input).
 
 foreach lib [concat [list $::env(LIBERTY)] $::env(MACRO_LIBS)] {
     read_liberty $lib
@@ -29,6 +32,11 @@ set_driving_cell -lib_cell sky130_fd_sc_hd__buf_2 -pin X $io_ports
 set_load 0.01 [all_outputs]
 
 set_power_activity -input -activity $::env(ACTIVITY)
+set activity_source vectorless
+if {[info exists ::env(ACTIVITY_TCL)] && $::env(ACTIVITY_TCL) ne ""} {
+    source $::env(ACTIVITY_TCL)
+    set activity_source simulation
+}
 
 # --- timing --------------------------------------------------------------
 report_checks -path_delay max -fields {fanout cap slew} -digits 3 > timing.rpt
@@ -38,6 +46,7 @@ report_checks -path_delay min -digits 3 >> timing.rpt
 set f [open sta_metrics.txt w]
 puts $f "clock_period_ns $period"
 puts $f "activity $::env(ACTIVITY)"
+puts $f "activity_source $activity_source"
 
 set setup [find_timing_paths -path_delay max -group_path_count 1]
 if {[llength $setup] > 0} {
