@@ -87,3 +87,6 @@ report_worst_slack -min -digits 3 >> timing.rpt
 
 # --- power ---------------------------------------------------------------
 report_power -digits 6 > power.rpt
+# How much of the design got measured activity (kept for checking; older
+# OpenSTA builds lack this command).
+catch {report_activity_annotation > activity_annotation.rpt}

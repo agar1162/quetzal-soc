@@ -178,6 +178,11 @@ def sta(syn_dir):
             out["energy_per_cycle_pj"] = round(total * period * 1e3, 3)
     elif pwr is not None:
         out["status"] = "no power total"
+    warns = set()
+    for name in ("sta.log", "power.rpt", "timing.rpt"):
+        warns.update(re.findall(r"^Warning\s*\d*:.*$", read(Path(syn_dir) / name) or "", re.M))
+    if warns:
+        out["warnings"] = sorted(warns)
     return out
 
 
@@ -341,6 +346,9 @@ def summary_md(m, base):
             row("Energy for the whole CoreMark run (µJ)", e.get("coremark_total_uj"), be.get("coremark_total_uj"), True)
             lines.append("")
 
+    if t.get("warnings"):
+        lines += ["<details><summary>OpenSTA warnings</summary>", ""]
+        lines += [f"- `{w}`" for w in t["warnings"]] + ["", "</details>", ""]
     lines.append(f"Benchmark status: Dhrystone **{d['status']}**, CoreMark **{c['status']}**, "
                  f"synthesis **{s['status']}**, timing/power **{t['status']}**.")
     lines.append("")

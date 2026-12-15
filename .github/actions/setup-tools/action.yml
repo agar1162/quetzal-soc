@@ -27,7 +27,7 @@ runs:
 
     - name: Cache Verilator
       id: cache-verilator
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ~/verilator
         key: verilator-${{ env.VERILATOR_VERSION }}-${{ runner.os }}-${{ runner.arch }}
@@ -51,7 +51,7 @@ runs:
 
     - name: Cache RISC-V toolchain
       id: cache-gcc
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: tools
         key: xpack-riscv-none-elf-gcc-${{ env.XPACK_GCC_VERSION }}-linux-x64
@@ -64,7 +64,7 @@ runs:
         curl -fsSL "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v${XPACK_GCC_VERSION}/xpack-riscv-none-elf-gcc-${XPACK_GCC_VERSION}-linux-x64.tar.gz" \
           | tar -xz -C tools
 
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@v6
       with:
         python-version: "3.13"
 
@@ -77,7 +77,7 @@ runs:
     - name: Cache sky130 PDK
       if: inputs.pdk == 'true'
       id: cache-pdk
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: pdk
         key: sky130-${{ env.SKY130_VERSION }}-fd_sc_hd
@@ -92,7 +92,7 @@ runs:
     - name: Cache OpenSTA
       if: inputs.sta == 'true'
       id: cache-sta
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ~/opensta
         key: opensta-${{ env.OPENSTA_COMMIT }}-${{ runner.os }}-${{ runner.arch }}
