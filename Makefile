@@ -142,6 +142,8 @@ STD_CELL_LIBRARY ?= sky130_fd_sc_hd
 CORNER           ?= tt_025C_1v80
 LIBERTY          := $(PDK_ROOT)/$(PDK)/libs.ref/$(STD_CELL_LIBRARY)/lib/$(STD_CELL_LIBRARY)__$(CORNER).lib
 CLOCK_PERIOD_NS  ?= 10
+# Load ABC assumes on every gate output when sizing and buffering (pF).
+ABC_LOAD_PF      ?= 0.033442
 SYN_DIR          := $(BUILD)/syn
 NETLIST          := $(SYN_DIR)/$(TOP).netlist.v
 MACRO_LIBS       := $(foreach m,$(MACROS),$(MACRO_DIR)/$(m)/$(m)_$(CORNER).lib)
@@ -160,6 +162,7 @@ syn:
 	     -e 's|@CLOCK_PERIOD_PS@|$(shell echo '$(CLOCK_PERIOD_NS) * 1000 / 1' | bc)|g' \
 	     -e 's|@READ_RTL@|read_slang --threads 1 -D SYNTHESIS --top $(TOP) $(RTL_SRCS)|g' \
 	     $(ROOT)/syn/synth.ys > $(SYN_DIR)/synth.ys
+	@printf 'set_driving_cell $(STD_CELL_LIBRARY)__inv_2\nset_load $(ABC_LOAD_PF)\n' > $(SYN_DIR)/abc.constr
 	@echo "Synthesizing $(TOP) to $(STD_CELL_LIBRARY) ($(CORNER), $(CLOCK_PERIOD_NS) ns)..."
 	@cd $(SYN_DIR) && $(YOSYS) -q -l yosys.log synth.ys > /dev/null 2>&1 || \
 	  { echo "Yosys failed, see $(SYN_DIR)/yosys.log:"; grep -iE -A3 'error' yosys.log | head -30; exit 1; }

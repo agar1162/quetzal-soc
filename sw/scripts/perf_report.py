@@ -132,7 +132,8 @@ def sta(syn_dir):
         return {"status": "missing"}
     raw = dict(line.split(" ", 1) for line in txt.splitlines() if " " in line)
     out = {"status": "ok"}
-    for key in ("clock_period_ns", "activity", "wns_ns", "whs_ns"):
+    for key in ("clock_period_ns", "activity", "wns_ns", "whs_ns",
+                "internal_wns_ns", "input_wns_ns", "output_wns_ns"):
         try:
             out[key] = round(float(raw[key]), 4)
         except (KeyError, ValueError):
@@ -147,11 +148,16 @@ def sta(syn_dir):
         for key in ("cycles", "flops", "flops_annotated"):
             if stats.get(key, "").strip().isdigit():
                 out[f"activity_{key}"] = int(stats[key])
-    period, wns = out.get("clock_period_ns"), out.get("wns_ns")
+    period = out.get("clock_period_ns")
+    if out.get("internal_wns_ns") is not None:
+        out["timing_met"] = out["internal_wns_ns"] >= 0
+    io = [out[k] for k in ("input_wns_ns", "output_wns_ns") if out.get(k) is not None]
+    if io:
+        out["io_timing_met"] = min(io) >= 0
+    # Fmax from internal (clk -> clk) paths only: I/O slack depends on the
+    # assumed external delays. The critical path needs (period - slack).
+    wns = out.get("internal_wns_ns")
     if period and wns is not None:
-        out["timing_met"] = wns >= 0
-        # The critical path needs (period - slack); its reciprocal is the
-        # fastest clock this netlist could run at (ideal clock, no wires).
         if period - wns > 0:
             out["critical_path_ns"] = round(period - wns, 3)
             out["fmax_mhz"] = round(1000.0 / (period - wns), 1)
@@ -213,24 +219,58 @@ def fmt(v):
     return str(v)
 
 
+# Which settings each section's numbers depend on: a section is compared
+# with the baseline only if these match (and the baseline recorded them).
+SECTION_SETTINGS = {
+    "bench": ("coremark_iters",),
+    "syn": ("clock_period_ns", "corner"),
+    "sta": ("clock_period_ns", "corner", "coremark_iters", "activity_source"),
+}
+
+
+def comparable(m, base, section):
+    """Return (ok, differing settings) for comparing one section."""
+    if not base:
+        return False, []
+    cur, old = m.get("settings", {}), base.get("settings", {})
+    diff = [k for k in SECTION_SETTINGS[section] if cur.get(k) is None or cur.get(k) != old.get(k)]
+    return not diff, diff
+
+
 def summary_md(m, base):
     b = base or {}
     lines = ["# Quetzal CI report", ""]
     if m.get("commit"):
         lines.append(f"Commit `{m['commit'][:10]}`" + (f", compared with main `{b['commit'][:10]}`" if b.get("commit") else ""))
         lines.append("")
+    skipped = {}
+    for sec in SECTION_SETTINGS:
+        ok, diff = comparable(m, base, sec)
+        if base and not ok:
+            skipped[sec] = diff
+    if skipped:
+        old = b.get("settings", {})
+        what = sorted({k for d in skipped.values() for k in d})
+        desc = ", ".join(f"{k} {old.get(k, 'not recorded')} → {m.get('settings', {}).get(k, '?')}" for k in what)
+        names = {"bench": "benchmarks", "syn": "synthesis", "sta": "timing/power"}
+        lines += [f"Not compared with main for {', '.join(names[s] for s in skipped)}: "
+                  f"different settings ({desc}).", ""]
+
+    def base_for(section, d):
+        return d if comparable(m, base, section)[0] else {}
 
     isa = m["isa"]
     passed = sum(1 for t in isa.values() if t["status"] == "pass")
     lines += ["## Headline numbers", "", "| Metric | Value |", "|---|---|"]
-    lines.append(f"| ISA tests (rv32ui) | {passed} / {len(isa)} passed |")
+    if isa:
+        lines.append(f"| ISA tests (rv32ui) | {passed} / {len(isa)} passed |")
 
     def row(name, cur, base_v, lower_is_better=False):
         lines.append(f"| {name} | {fmt(cur)}{fmt_delta(cur, base_v, lower_is_better)} |")
 
-    d, bd = m["dhrystone"], b.get("dhrystone", {})
-    c, bc = m["coremark"], b.get("coremark", {})
-    s, bs = m["synthesis"], b.get("synthesis", {})
+    d, bd = m["dhrystone"], base_for("bench", b.get("dhrystone", {}))
+    c, bc = m["coremark"], base_for("bench", b.get("coremark", {}))
+    s, bs = m["synthesis"], base_for("syn", b.get("synthesis", {}))
     row("Dhrystone DMIPS/MHz", d.get("dmips_per_mhz"), bd.get("dmips_per_mhz"))
     row("Dhrystone cycles / run", d.get("cycles_per_run"), bd.get("cycles_per_run"), True)
     row("CoreMark/MHz", c.get("coremark_per_mhz"), bc.get("coremark_per_mhz"))
@@ -248,15 +288,20 @@ def summary_md(m, base):
     row("CPI (CoreMark)", c.get("cpi"), bc.get("cpi"), True)
     lines.append("")
 
-    t, bt = m["sta"], b.get("sta", {})
+    t, bt = m["sta"], base_for("sta", b.get("sta", {}))
     if t["status"] != "missing":
         lines += [f"## Timing (OpenSTA, {t.get('clock_period_ns', '?')} ns target)", "",
                   "| Metric | Value |", "|---|---|"]
         if "timing_met" in t:
-            lines.append(f"| Setup timing | {'✅ met' if t['timing_met'] else '❌ violated'} |")
-        row("Worst setup slack (ns)", t.get("wns_ns"), bt.get("wns_ns"))
+            lines.append(f"| Setup timing, internal | {'✅ met' if t['timing_met'] else '❌ violated'} |")
+        if "io_timing_met" in t:
+            lines.append(f"| Setup timing, I/O (assumed 20% external delay) | "
+                         f"{'✅ met' if t['io_timing_met'] else '⚠️ violated'} |")
+        row("Internal setup slack (ns)", t.get("internal_wns_ns"), bt.get("internal_wns_ns"))
+        row("Input → reg slack (ns)", t.get("input_wns_ns"), bt.get("input_wns_ns"))
+        row("Reg → output slack (ns)", t.get("output_wns_ns"), bt.get("output_wns_ns"))
         row("Worst hold slack (ns)", t.get("whs_ns"), bt.get("whs_ns"))
-        row("Critical path (ns)", t.get("critical_path_ns"), bt.get("critical_path_ns"), True)
+        row("Internal critical path (ns)", t.get("critical_path_ns"), bt.get("critical_path_ns"), True)
         row("Fmax (MHz)", t.get("fmax_mhz"), bt.get("fmax_mhz"))
         if t.get("fmax_mhz") and c.get("coremark_per_mhz"):
             cm = round(t["fmax_mhz"] * c["coremark_per_mhz"], 1)
@@ -270,7 +315,7 @@ def summary_md(m, base):
         p, bp = t.get("power_w"), bt.get("power_w", {})
         if p:
             mw = lambda v: None if v is None else round(v * 1e3, 3)
-            e, be = m["energy"], b.get("energy", {})
+            e, be = m["energy"], base_for("sta", b.get("energy", {}))
             if t.get("activity_source") == "simulation":
                 fl, fa = t.get("activity_flops"), t.get("activity_flops_annotated")
                 cov = f", {fa:,} of {fl:,} flip-flops ({100 * fa / fl:.1f}%)" if fl and fa else ""
@@ -301,7 +346,7 @@ def summary_md(m, base):
     lines.append("")
 
     if isa:
-        bisa = b.get("isa", {})
+        bisa = base_for("bench", b.get("isa", {}))
         lines += ["<details><summary>ISA tests: cycles per test</summary>", "",
                   "| Test | Result | Cycles |", "|---|---|---|"]
         for name, t in isa.items():
@@ -314,7 +359,9 @@ def summary_md(m, base):
               "figures are per-MHz figures. CoreMark runs too briefly in simulation to be a "
               "valid published score. Area excludes routing; it is the Yosys cell-area sum. "
               "Timing and power are from OpenSTA on the synthesized netlist with an ideal clock "
-              "and no wires, so they are optimistic (no clock-tree or wire power). Power uses "
+              "and no wires, so they are optimistic (no clock-tree or wire power). Fmax comes "
+              "from internal register/SRAM paths; I/O paths assume 20% of the cycle outside "
+              "the chip, and reset is excluded (it gets its own buffer tree in layout). Power uses "
               "the toggle rates of each RTL signal measured while CoreMark runs, applied to the "
               "netlist cells that drive them; energy figures multiply it by the benchmarks' "
               "cycle counts. Good for comparing commits, not a silicon measurement."]
@@ -326,6 +373,8 @@ def main():
     ap.add_argument("--build", default="build")
     ap.add_argument("--baseline")
     ap.add_argument("--commit", default="")
+    ap.add_argument("--setting", action="append", default=[], metavar="KEY=VALUE",
+                    help="run settings, recorded so only like-for-like runs are compared")
     args = ap.parse_args()
 
     build = Path(args.build)
@@ -339,6 +388,12 @@ def main():
         "sta": sta(build / "syn"),
     }
     metrics["energy"] = energy(metrics)
+    settings = dict(kv.split("=", 1) for kv in args.setting if "=" in kv)
+    if metrics["sta"].get("activity_source"):
+        settings["activity_source"] = metrics["sta"]["activity_source"]
+    if "clock_period_ns" in settings:
+        settings["clock_period_ns"] = str(float(settings["clock_period_ns"]))
+    metrics["settings"] = settings
 
     base = None
     if args.baseline and Path(args.baseline).is_file():

@@ -13,7 +13,9 @@ opt -purge
 
 # --- technology mapping -------------------------------------------------------
 dfflibmap -liberty @LIBERTY@
-abc -D @CLOCK_PERIOD_PS@ -liberty @LIBERTY@
+# abc.constr (driving cell, output load) turns on ABC's buffering and gate
+# sizing, so high-fanout nets get buffer trees instead of one weak driver.
+abc -D @CLOCK_PERIOD_PS@ -constr abc.constr -liberty @LIBERTY@
 opt_clean -purge
 
 # Tie-off constants and buffer direct input->output connections so the netlist

@@ -92,7 +92,9 @@ jobs:
       - name: Performance report
         if: always()
         run: |
-          make report REPORT_ARGS="--commit $GITHUB_SHA --baseline baseline/report/metrics.json"
+          make report REPORT_ARGS="--commit $GITHUB_SHA --baseline baseline/report/metrics.json \
+            --setting clock_period_ns=${{ inputs.clock_period_ns }} --setting corner=${{ inputs.corner }} \
+            --setting coremark_iters=${{ inputs.coremark_iters }}"
           {
             cat build/report/summary.md
             echo ""

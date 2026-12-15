@@ -135,7 +135,11 @@ Two GitHub Actions workflows share their tool setup
   a Verilator model built with `--trace-saif`, and `make sta` gives each
   netlist cell that drives a named RTL signal (over 99% of the flip-flops,
   plus the SRAM controls) its measured toggle rate, so power and energy
-  follow what the RTL actually does. Timing uses an ideal clock and no
+  follow what the RTL actually does. Synthesis buffers high-fanout nets
+  (max fanout about 30, as a layout tool would), reset is left out of timing,
+  and Fmax comes from internal paths only, with I/O paths reported apart.
+  Runs are compared with `main` only when their clock, corner, CoreMark
+  iterations and activity source match. Timing uses an ideal clock and no
   wires, and power leaves out clock-tree and wire power, so treat both as
   estimates for comparing commits. `make sta` needs OpenSTA; CI builds it
   with `.github/scripts/build-opensta.sh`.
