@@ -1,24 +1,19 @@
 // Quetzal simulation testbench: clock/reset, 1 MiB RAM, MMIO, and pass/fail.
 // The memory map is documented in sw/common/quetzal.h.
 //
-// Core interface expected by this testbench:
-//   * Instruction port: core drives imem_addr; imem_rdata returns the word at
-//     that address in the same cycle (combinational read).
-//   * Data port: loads are combinational like the instruction port; stores
-//     commit on the rising clock edge when dmem_we is high, writing the bytes
-//     enabled in dmem_wstrb.
-//   * Addresses are byte addresses; memory ignores addr[1:0] and returns the
-//     whole aligned word, so the core shifts/extends sub-word loads and places
-//     sub-word store data and strobes itself.
-//   * rst_n is active-low; the core starts fetching at RESET_PC once it rises.
+// DUT: qz_top (core + caches). Main memory is tb_ext_mem, which speaks the
+// 151 ExtMemModel protocol; the program image is loaded into it. MMIO
+// (TOHOST, console, cycle counter) arrives on qz_top's uncached mmio_* port.
+// rst_n is active-low; the core starts fetching at RESET_PC once it rises.
 //
 // Plusargs:
 //   +hex=<file>        program image ($readmemh, one 32-bit word per line)
-//   +max_cycles=<n>    give up after n cycles (default 10,000,000)
+//   +max_cycles=<n>    give up after n cycles (default 100,000,000)
 //   +trace=<file.fst>  dump waveforms
 `timescale 1ns/1ps
 
 module tb_top;
+    import qz_pkg::*;
 
     localparam logic [31:0] MEM_BASE     = 32'h8000_0000;
     localparam int unsigned MEM_WORDS    = (1 << 20) / 4;   // 1 MiB
@@ -34,75 +29,80 @@ module tb_top;
     always #5 clk = ~clk;   // 100 MHz nominal
 
     // ------------------------------------------------------------ DUT
-    logic [31:0] imem_addr, imem_rdata;
-    logic [31:0] dmem_addr, dmem_wdata, dmem_rdata;
-    logic        dmem_re, dmem_we;
-    logic [3:0]  dmem_wstrb;
+    logic                          mem_req_valid, mem_req_ready, mem_req_rw;
+    logic [MEM_ADDR_BITS-1:0]     mem_req_addr;
+    logic [MEM_TAG_BITS-1:0]      mem_req_tag, mem_resp_tag;
+    logic                          mem_req_data_valid, mem_req_data_ready;
+    logic [MEM_DATA_BITS-1:0]     mem_req_data_bits, mem_resp_data;
+    logic [(MEM_DATA_BITS/8)-1:0] mem_req_data_mask;
+    logic                          mem_resp_valid;
+    logic [31:0]                   mmio_addr, mmio_wdata, mmio_rdata, csr;
+    logic                          mmio_re, mmio_we;
+    logic [3:0]                    mmio_wstrb;
 
-    quetzal_core #(.RESET_PC(MEM_BASE)) dut (
-        .clk        (clk),
-        .rst_n      (rst_n),
-        .imem_addr  (imem_addr),
-        .imem_rdata (imem_rdata),
-        .dmem_addr  (dmem_addr),
-        .dmem_re    (dmem_re),
-        .dmem_we    (dmem_we),
-        .dmem_wstrb (dmem_wstrb),
-        .dmem_wdata (dmem_wdata),
-        .dmem_rdata (dmem_rdata)
+    qz_top #(.RESET_PC(MEM_BASE)) u_dut (
+        .clk, .rst_n,
+        .mem_req_valid, .mem_req_ready, .mem_req_rw, .mem_req_addr, .mem_req_tag,
+        .mem_req_data_valid, .mem_req_data_ready, .mem_req_data_bits, .mem_req_data_mask,
+        .mem_resp_valid, .mem_resp_tag, .mem_resp_data,
+        .mmio_addr, .mmio_re, .mmio_we, .mmio_wstrb, .mmio_wdata, .mmio_rdata,
+        .csr
     );
 
     // ------------------------------------------------------------ memory
-    logic [31:0] mem [MEM_WORDS];
+    tb_ext_mem #(.MEM_BASE(MEM_BASE), .MEM_WORDS(MEM_WORDS)) u_mem (
+        .clk, .rst_n,
+        .mem_req_valid, .mem_req_ready, .mem_req_rw, .mem_req_addr, .mem_req_tag,
+        .mem_req_data_valid, .mem_req_data_ready, .mem_req_data_bits, .mem_req_data_mask,
+        .mem_resp_valid, .mem_resp_data, .mem_resp_tag
+    );
+
     logic [63:0] cycle;
 
-    function automatic logic in_ram(logic [31:0] addr);
-        return (addr - MEM_BASE) < (MEM_WORDS * 4);
-    endfunction
-
-    /* verilator lint_off UNUSEDSIGNAL */
-    function automatic logic [17:0] word_idx(logic [31:0] addr);
-        logic [31:0] off;
-        off = addr - MEM_BASE;
-        return off[19:2];
-    endfunction
-    /* verilator lint_on UNUSEDSIGNAL */
-
-    assign imem_rdata = in_ram(imem_addr) ? mem[word_idx(imem_addr)] : 32'h0000_0000;
-
     always_comb begin
-        dmem_rdata = 32'h0;
-        if (in_ram(dmem_addr))             dmem_rdata = mem[word_idx(dmem_addr)];
-        else if (dmem_addr == MMIO_CYC_LO) dmem_rdata = cycle[31:0];
-        else if (dmem_addr == MMIO_CYC_HI) dmem_rdata = cycle[63:32];
+        mmio_rdata = 32'h0;
+        if      (mmio_addr == MMIO_CYC_LO) mmio_rdata = cycle[31:0];
+        else if (mmio_addr == MMIO_CYC_HI) mmio_rdata = cycle[63:32];
     end
 
-    // dmem_re is part of the interface (useful for read side effects later)
-    // but this memory model doesn't need it.
+    // mmio_re is part of the interface (for read side effects later) but
+    // nothing here needs it.
     logic unused_re;
-    assign unused_re = dmem_re;
+    assign unused_re = mmio_re;
 
     // ------------------------------------------------------------ run control
+    task automatic finish_tohost(logic [31:0] value);
+        if (value == 32'd1) begin
+            $display("[tb] PASS after %0d cycles", cycle + 64'd1);
+            $finish;
+        end else begin
+            $display("[tb] FAIL: test/exit code %0d after %0d cycles", value >> 1, cycle + 64'd1);
+            $fatal(1, "simulation failed");
+        end
+    endtask
+
     string       hex_file, trace_file;
     logic [63:0] max_cycles;
 
     initial begin
         rst_n = 1'b0;
-        foreach (mem[i]) mem[i] = 32'h0;
+        foreach (u_mem.mem[i]) u_mem.mem[i] = 32'h0;
         if (!$value$plusargs("hex=%s", hex_file)) begin
             $display("[tb] ERROR: no program given, run with +hex=<file>");
             $fatal(1, "simulation failed");
         end
-        $readmemh(hex_file, mem);
-        if (!$value$plusargs("max_cycles=%d", max_cycles)) max_cycles = 64'd10_000_000;
+        $readmemh(hex_file, u_mem.mem);
+        if (!$value$plusargs("max_cycles=%d", max_cycles)) max_cycles = 64'd100_000_000;
         if ($value$plusargs("trace=%s", trace_file)) begin
             $dumpfile(trace_file);
             $dumpvars(0, tb_top);
             $display("[tb] waveform: %s", trace_file);
         end
         $display("[tb] program: %s", hex_file);
+        // Release reset on a falling edge so no flop sees it change at the
+        // same instant as its clock edge.
         repeat (5) @(posedge clk);
-        rst_n = 1'b1;
+        @(negedge clk) rst_n = 1'b1;
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -111,30 +111,23 @@ module tb_top;
         end else begin
             cycle <= cycle + 64'd1;
 
-            if (dmem_we) begin
-                if (in_ram(dmem_addr)) begin
-                    for (int b = 0; b < 4; b++)
-                        if (dmem_wstrb[b]) mem[word_idx(dmem_addr)][8*b +: 8] <= dmem_wdata[8*b +: 8];
-                end else if (dmem_addr == MMIO_CONSOLE) begin
-                    $write("%c", dmem_wdata[7:0]);
+            if (mmio_we) begin
+                if (mmio_addr == MMIO_CONSOLE) begin
+                    $write("%c", mmio_wdata[7:0]);
                     $fflush();
-                end else if (dmem_addr == MMIO_TOHOST) begin
-                    if (dmem_wdata == 32'd1) begin
-                        $display("[tb] PASS after %0d cycles", cycle + 64'd1);
-                        $finish;
-                    end else begin
-                        $display("[tb] FAIL: test/exit code %0d after %0d cycles",
-                                 dmem_wdata >> 1, cycle + 64'd1);
-                        $fatal(1, "simulation failed");
-                    end
+                end else if (mmio_addr == MMIO_TOHOST) begin
+                    finish_tohost(mmio_wdata);
                 end else begin
                     $display("[tb] WARNING: store to unmapped address 0x%08h (cycle %0d)",
-                             dmem_addr, cycle);
+                             mmio_addr, cycle);
                 end
             end
 
+            // The 151 test environment reports through csrw tohost instead.
+            if (csr != 32'd0) finish_tohost(csr);
+
             if (cycle >= max_cycles) begin
-                $display("[tb] TIMEOUT after %0d cycles (imem_addr = 0x%08h)", cycle, imem_addr);
+                $display("[tb] TIMEOUT after %0d cycles (pc = 0x%08h)", cycle, u_dut.icache_addr);
                 $fatal(1, "simulation failed");
             end
         end

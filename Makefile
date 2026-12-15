@@ -22,10 +22,10 @@ PYTHON       ?= $(ROOT)/.venv/bin/python3
 # ---------------------------------------------------------------------------
 # Design
 # ---------------------------------------------------------------------------
-TOP       := quetzal_core
+TOP       := qz_top
 TB_TOP    := tb_top
 RTL_SRCS  := $(addprefix $(ROOT)/,$(shell grep -Ev '^[[:space:]]*(\#|//|$$)' $(ROOT)/rtl/filelist.f))
-TB_SRCS   := $(ROOT)/tb/tb_top.sv
+TB_SRCS   := $(ROOT)/tb/tb_ext_mem.sv $(ROOT)/tb/tb_top.sv
 
 # Hard macros (SRAMs): rtl/macros.f lists them by name. Simulation compiles
 # their Verilog models; synthesis reads their .lib files as black boxes.
@@ -42,7 +42,7 @@ include $(ROOT)/sw/sw.mk
 SIM_DIR    := $(BUILD)/sim
 SIM_BIN    := $(SIM_DIR)/obj_dir/V$(TB_TOP)
 PROG       ?= hello
-MAX_CYCLES ?= 10000000
+MAX_CYCLES ?= 100000000
 TEST_MAX_CYCLES ?= 100000
 SEED       ?= 1
 

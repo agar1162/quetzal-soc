@@ -1,3 +1,5 @@
 `verilator_config
 // Third-party macro models: don't lint code we don't own.
 lint_off -file "*/ip/*"
+// Unused outputs are left unconnected on purpose (`.port()`).
+lint_off -rule PINCONNECTEMPTY

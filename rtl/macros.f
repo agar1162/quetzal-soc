@@ -4,3 +4,4 @@
 #   make syn   reads its timing file (<name>_<CORNER>.lib) and keeps the
 #              macro as a black-box cell instead of synthesizing it
 sram22_256x32m4w8
+sram22_64x32m4w8
