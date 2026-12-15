@@ -29,6 +29,7 @@ make test                   # all rv32ui tests, with a pass/fail summary
 make bench                  # Dhrystone + CoreMark
 make lint                   # verilator --lint-only -Wall
 make syn                    # Yosys -> sky130_fd_sc_hd, area report + netlist
+make sta                    # OpenSTA on that netlist: slack, Fmax, power
 make help                   # everything else
 ```
 
@@ -119,10 +120,17 @@ Two GitHub Actions workflows share their tool setup
   the run.
 - **Performance** (`.github/workflows/perf.yml`) runs only when started by
   hand: Actions tab, "Performance", "Run workflow", then pick a branch. It runs
-  `make bench` and `make syn`, then `make report`, and shows DMIPS/MHz,
-  CoreMark/MHz, area, cells and flip-flops on the run's Summary page, with the
-  change from the last successful Performance run on `main`. You can set the
-  CoreMark iterations, clock period and corner when starting it. It fails only
-  if a benchmark breaks or synthesis fails, not if the numbers get worse.
+  `make bench`, `make syn` and `make sta`, then `make report`, and shows
+  DMIPS/MHz, CoreMark/MHz, area, cells and flip-flops, timing (worst setup and
+  hold slack, critical path, Fmax) and power and energy (total power split
+  into internal/switching/leakage, energy per cycle, per instruction, per
+  CoreMark iteration and per Dhrystone run) on the run's Summary page, with
+  the change from the last successful Performance run on `main`. You can set
+  the CoreMark iterations, clock period, corner and the switching activity
+  assumed for power when starting it. It fails only if a benchmark, synthesis
+  or STA breaks, not if the numbers get worse (negative slack included).
+  Timing uses an ideal clock and no wires, and power is vectorless, so treat
+  both as estimates for comparing commits. `make sta` needs OpenSTA; CI builds
+  it with `.github/scripts/build-opensta.sh`.
 
 Run `make report` locally after the other targets for the same table.
