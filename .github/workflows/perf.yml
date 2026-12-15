@@ -1,6 +1,7 @@
 # Performance report, run by hand: Actions tab -> "Performance" -> Run workflow
-# (pick a branch). Runs Dhrystone, CoreMark and sky130 synthesis, and shows
-# DMIPS/MHz, CoreMark/MHz, area and cell counts on the run's Summary page,
+# (pick a branch). Runs Dhrystone, CoreMark, sky130 synthesis and OpenSTA, and
+# shows DMIPS/MHz, CoreMark/MHz, area, cell counts, timing (slack, Fmax) and
+# power/energy estimates on the run's Summary page,
 # compared with the last successful Performance run on main. The numbers are
 # kept as the `quetzal-perf` artifact.
 name: Performance
@@ -19,6 +20,9 @@ on:
         type: choice
         default: tt_025C_1v80
         options: [tt_025C_1v80, ss_100C_1v60, ff_n40C_1v95]
+      power_activity:
+        description: Switching activity assumed at the inputs for power (0-1)
+        default: "0.1"
 
 permissions:
   contents: read
@@ -28,6 +32,7 @@ env:
   VERILATOR_VERSION: v5.050
   XPACK_GCC_VERSION: 15.2.0-1
   SKY130_VERSION: 18519922fbe66f4bb44388c662ab9bb1daa19f53
+  OPENSTA_COMMIT: 99c460bc9382c877ee910987abdd2036d0578e95
   PY_PACKAGES: ciel==3.3.0 yowasp-yosys==0.71.0.0.post1285
   GITHUB_TOKEN: ${{ github.token }}   # ciel's GitHub downloads
   MAKEFLAGS: BREW_PREFIX=
@@ -45,6 +50,7 @@ jobs:
       - uses: ./.github/actions/setup-tools
         with:
           pdk: "true"
+          sta: "true"
 
       - name: Benchmarks (Dhrystone, CoreMark)
         id: bench
@@ -55,6 +61,14 @@ jobs:
         id: syn
         continue-on-error: true
         run: make syn CLOCK_PERIOD_NS=${{ inputs.clock_period_ns }} CORNER=${{ inputs.corner }}
+
+      - name: Timing and power (OpenSTA)
+        id: sta
+        if: steps.syn.outcome == 'success'
+        continue-on-error: true
+        run: |
+          make sta CLOCK_PERIOD_NS=${{ inputs.clock_period_ns }} CORNER=${{ inputs.corner }} \
+                   POWER_ACTIVITY=${{ inputs.power_activity }}
 
       - name: Fetch main's metrics for comparison
         continue-on-error: true
@@ -78,9 +92,11 @@ jobs:
             cat build/report/summary.md
             echo ""
             echo "Settings: branch \`$GITHUB_REF_NAME\`, CoreMark iterations ${{ inputs.coremark_iters }}," \
-                 "clock ${{ inputs.clock_period_ns }} ns, corner ${{ inputs.corner }}."
+                 "clock ${{ inputs.clock_period_ns }} ns, corner ${{ inputs.corner }}," \
+                 "power input activity ${{ inputs.power_activity }}."
             echo ""
-            echo "Steps: benchmarks **${{ steps.bench.outcome }}**, synthesis **${{ steps.syn.outcome }}**."
+            echo "Steps: benchmarks **${{ steps.bench.outcome }}**, synthesis **${{ steps.syn.outcome }}**," \
+                 "timing/power **${{ steps.sta.outcome }}**."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload report and logs
@@ -93,10 +109,13 @@ jobs:
             build/sim/logs/
             build/syn/area.rpt
             build/syn/yosys.log
+            build/syn/timing.rpt
+            build/syn/power.rpt
+            build/syn/sta.log
           if-no-files-found: warn
 
-      # A slower or bigger design is not a failure; a broken benchmark or
-      # synthesis run is.
+      # A slower, bigger or hungrier design (even negative slack) is not a
+      # failure; a broken benchmark, synthesis or STA run is.
       - name: Fail if a benchmark or synthesis broke
         if: always()
         run: |
@@ -111,6 +130,8 @@ jobs:
               bad.append(f"coremark: wrong checksum {m['coremark']['crcfinal']}")
           if m["synthesis"]["status"] != "ok":
               bad.append("synthesis: no area report")
+          elif m["sta"]["status"] != "ok":
+              bad.append(f"timing/power: {m['sta']['status']} (see build/syn/sta.log)")
           for b in bad:
               print(f"::error::{b}")
           sys.exit(1 if bad else 0)

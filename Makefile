@@ -146,6 +146,25 @@ syn:
 	@echo "  Reports:   $(SYN_DIR)/area.rpt, $(SYN_DIR)/yosys.log"
 
 # ---------------------------------------------------------------------------
+# Static timing and power (OpenSTA), on the netlist from `make syn`
+# ---------------------------------------------------------------------------
+STA            ?= $(shell command -v sta 2>/dev/null || echo $(HOME)/opensta/bin/sta)
+POWER_ACTIVITY ?= 0.1
+
+.PHONY: sta
+sta:
+	@test -f $(NETLIST) || { echo "No netlist at $(NETLIST): run 'make syn' first."; exit 1; }
+	@test -x $(STA) || { echo "OpenSTA not found ($(STA)); see .github/scripts/build-opensta.sh"; exit 1; }
+	@echo "Timing and power of $(TOP) ($(CORNER), $(CLOCK_PERIOD_NS) ns, activity $(POWER_ACTIVITY))..."
+	@cd $(SYN_DIR) && LIBERTY='$(LIBERTY)' MACRO_LIBS='$(MACRO_LIBS)' NETLIST='$(NETLIST)' TOP='$(TOP)' \
+	  CLOCK_PERIOD_NS='$(CLOCK_PERIOD_NS)' ACTIVITY='$(POWER_ACTIVITY)' \
+	  $(STA) -no_init -no_splash -exit $(ROOT)/syn/sta.tcl > sta.log 2>&1 || \
+	  { echo "OpenSTA failed, see $(SYN_DIR)/sta.log:"; tail -20 sta.log; exit 1; }
+	@cat $(SYN_DIR)/sta_metrics.txt | sed 's/^/  /'
+	@awk '/^Total/ {print "  Power:     " $$(NF-1) " W total"}' $(SYN_DIR)/power.rpt
+	@echo "  Reports:   $(SYN_DIR)/timing.rpt, $(SYN_DIR)/power.rpt, $(SYN_DIR)/sta.log"
+
+# ---------------------------------------------------------------------------
 # Software
 # ---------------------------------------------------------------------------
 .PHONY: sw
@@ -172,6 +191,7 @@ help:
 	@echo "  make report                 summarize test, benchmark and synthesis results (build/report/)"
 	@echo "  make lint                   Verilator -Wall lint of the RTL"
 	@echo "  make syn                    synthesize to sky130_fd_sc_hd (CLOCK_PERIOD_NS=$(CLOCK_PERIOD_NS), CORNER=$(CORNER))"
+	@echo "  make sta                    timing and power of the synthesized netlist (OpenSTA, POWER_ACTIVITY=$(POWER_ACTIVITY))"
 	@echo "  make sw                     build every program (ELF, hex, disassembly) into build/sw/"
 	@echo "  make clean                  remove build/"
 	@echo ""

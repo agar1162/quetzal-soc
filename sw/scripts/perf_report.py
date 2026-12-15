@@ -51,10 +51,20 @@ def isa_tests(logs_dir):
     return tests
 
 
+def tb_stats(log, out):
+    """Add instret/CPI/mispredicts from the testbench's stats line."""
+    m = log and re.search(r"\[tb\] stats: instret (\d+)\s+CPI ([\d.]+).*?mispredicts (\d+)", log)
+    if m:
+        out["instret"] = int(m.group(1))
+        out["cpi"] = float(m.group(2))
+        out["mispredicts"] = int(m.group(3))
+
+
 def dhrystone(logs_dir):
     log = read(Path(logs_dir) / "dhrystone.log")
     status, cycles = tb_result(log)
     out = {"status": status, "cycles": cycles}
+    tb_stats(log, out)
     if log:
         m = re.search(r"Dhrystones per Second:\s*(\d+)", log)
         if m:
@@ -71,6 +81,7 @@ def coremark(logs_dir):
     log = read(Path(logs_dir) / "coremark.log")
     status, cycles = tb_result(log)
     out = {"status": status, "cycles": cycles}
+    tb_stats(log, out)
     if log:
         m = re.search(r"Iterations/Sec\s*:\s*([\d.]+)", log)
         if m:
@@ -111,6 +122,68 @@ def synthesis(syn_dir):
         ffs += int(m.group(1))
     if ffs:
         out["flip_flops"] = ffs
+    return out
+
+
+def sta(syn_dir):
+    """Timing and power from `make sta` (sta_metrics.txt, power.rpt)."""
+    txt = read(Path(syn_dir) / "sta_metrics.txt")
+    if txt is None:
+        return {"status": "missing"}
+    raw = dict(line.split(" ", 1) for line in txt.splitlines() if " " in line)
+    out = {"status": "ok"}
+    for key in ("clock_period_ns", "activity", "wns_ns", "whs_ns"):
+        try:
+            out[key] = round(float(raw[key]), 4)
+        except (KeyError, ValueError):
+            pass
+    for key in ("critical_start", "critical_end"):
+        if key in raw:
+            out[key] = raw[key].strip()
+    period, wns = out.get("clock_period_ns"), out.get("wns_ns")
+    if period and wns is not None:
+        out["timing_met"] = wns >= 0
+        # The critical path needs (period - slack); its reciprocal is the
+        # fastest clock this netlist could run at (ideal clock, no wires).
+        if period - wns > 0:
+            out["critical_path_ns"] = round(period - wns, 3)
+            out["fmax_mhz"] = round(1000.0 / (period - wns), 1)
+
+    pwr = read(Path(syn_dir) / "power.rpt")
+    num = r"(-?[\d.]+(?:[eE][-+]?\d+)?)"
+    m = pwr and re.search(rf"^Total\s+{num}\s+{num}\s+{num}\s+{num}", pwr, re.M)
+    if m:
+        internal, switching, leakage, total = (float(g) for g in m.groups())
+        out["power_w"] = {"internal": internal, "switching": switching,
+                          "leakage": leakage, "total": total}
+        for group in ("Sequential", "Combinational", "Clock", "Macro", "Pad"):
+            g = re.search(rf"^{group}\s+{num}\s+{num}\s+{num}\s+{num}", pwr, re.M)
+            if g:
+                out["power_w"][group.lower()] = float(g.group(4))
+        if period:
+            # Energy per clock cycle at the analysed clock: P * T.
+            out["energy_per_cycle_pj"] = round(total * period * 1e3, 3)
+    elif pwr is not None:
+        out["status"] = "no power total"
+    return out
+
+
+def energy(m):
+    """Energy per benchmark unit of work, from cycles and energy per cycle."""
+    epc = m["sta"].get("energy_per_cycle_pj")
+    if epc is None:
+        return {}
+    out = {}
+    c, d = m["coremark"], m["dhrystone"]
+    if c.get("total_ticks") and c.get("iterations"):
+        out["coremark_iteration_uj"] = round(epc * c["total_ticks"] / c["iterations"] / 1e6, 3)
+    if d.get("cycles_per_run"):
+        out["dhrystone_run_nj"] = round(epc * d["cycles_per_run"] / 1e3, 4)
+    cpi = c.get("cpi") or d.get("cpi")
+    if cpi:
+        out["instruction_pj"] = round(epc * cpi, 3)
+    if c.get("cycles"):
+        out["coremark_total_uj"] = round(epc * c["cycles"] / 1e6, 3)
     return out
 
 
@@ -165,9 +238,51 @@ def summary_md(m, base):
         beff = (bc["coremark_per_mhz"] / (bs["area_um2"] / 1e6)
                 if bs.get("area_um2") and bc.get("coremark_per_mhz") else None)
         row("CoreMark/MHz per mm²", round(eff, 3), beff and round(beff, 3))
+    row("CPI (CoreMark)", c.get("cpi"), bc.get("cpi"), True)
     lines.append("")
+
+    t, bt = m["sta"], b.get("sta", {})
+    if t["status"] != "missing":
+        lines += [f"## Timing (OpenSTA, {t.get('clock_period_ns', '?')} ns target)", "",
+                  "| Metric | Value |", "|---|---|"]
+        if "timing_met" in t:
+            lines.append(f"| Setup timing | {'✅ met' if t['timing_met'] else '❌ violated'} |")
+        row("Worst setup slack (ns)", t.get("wns_ns"), bt.get("wns_ns"))
+        row("Worst hold slack (ns)", t.get("whs_ns"), bt.get("whs_ns"))
+        row("Critical path (ns)", t.get("critical_path_ns"), bt.get("critical_path_ns"), True)
+        row("Fmax (MHz)", t.get("fmax_mhz"), bt.get("fmax_mhz"))
+        if t.get("fmax_mhz") and c.get("coremark_per_mhz"):
+            cm = round(t["fmax_mhz"] * c["coremark_per_mhz"], 1)
+            bcm = (round(bt["fmax_mhz"] * bc["coremark_per_mhz"], 1)
+                   if bt.get("fmax_mhz") and bc.get("coremark_per_mhz") else None)
+            row("CoreMark at Fmax", cm, bcm)
+        if t.get("critical_start"):
+            lines.append(f"| Critical path | `{t['critical_start']}` → `{t['critical_end']}` |")
+        lines.append("")
+
+        p, bp = t.get("power_w"), bt.get("power_w", {})
+        if p:
+            mw = lambda v: None if v is None else round(v * 1e3, 3)
+            e, be = m["energy"], b.get("energy", {})
+            lines += [f"## Power and energy (at {t.get('clock_period_ns', '?')} ns, "
+                      f"input activity {t.get('activity', '?')})", "",
+                      "| Metric | Value |", "|---|---|"]
+            row("Total power (mW)", mw(p["total"]), mw(bp.get("total")), True)
+            row("  internal (mW)", mw(p["internal"]), mw(bp.get("internal")), True)
+            row("  switching (mW)", mw(p["switching"]), mw(bp.get("switching")), True)
+            row("  leakage (mW)", mw(p["leakage"]), mw(bp.get("leakage")), True)
+            for grp in ("clock", "sequential", "combinational", "macro"):
+                if grp in p:
+                    row(f"  {grp} (mW)", mw(p[grp]), mw(bp.get(grp)), True)
+            row("Energy per cycle (pJ)", t.get("energy_per_cycle_pj"), bt.get("energy_per_cycle_pj"), True)
+            row("Energy per instruction (pJ)", e.get("instruction_pj"), be.get("instruction_pj"), True)
+            row("Energy per CoreMark iteration (µJ)", e.get("coremark_iteration_uj"), be.get("coremark_iteration_uj"), True)
+            row("Energy per Dhrystone run (nJ)", e.get("dhrystone_run_nj"), be.get("dhrystone_run_nj"), True)
+            row("Energy for the whole CoreMark run (µJ)", e.get("coremark_total_uj"), be.get("coremark_total_uj"), True)
+            lines.append("")
+
     lines.append(f"Benchmark status: Dhrystone **{d['status']}**, CoreMark **{c['status']}**, "
-                 f"synthesis **{s['status']}**.")
+                 f"synthesis **{s['status']}**, timing/power **{t['status']}**.")
     lines.append("")
 
     if isa:
@@ -182,7 +297,12 @@ def summary_md(m, base):
 
     lines += ["Benchmarks run in Verilator with a nominal 1 MHz clock, so per-second "
               "figures are per-MHz figures. CoreMark runs too briefly in simulation to be a "
-              "valid published score. Area excludes routing; it is the Yosys cell-area sum."]
+              "valid published score. Area excludes routing; it is the Yosys cell-area sum. "
+              "Timing and power are from OpenSTA on the synthesized netlist with an ideal clock "
+              "and no wires, so they are optimistic. Power is vectorless (the stated input "
+              "activity is propagated through the logic, not measured in simulation); energy "
+              "figures multiply it by the benchmarks' cycle counts. Use them to compare commits, "
+              "not as silicon numbers."]
     return "\n".join(lines) + "\n"
 
 
@@ -201,7 +321,9 @@ def main():
         "dhrystone": dhrystone(logs),
         "coremark": coremark(logs),
         "synthesis": synthesis(build / "syn"),
+        "sta": sta(build / "syn"),
     }
+    metrics["energy"] = energy(metrics)
 
     base = None
     if args.baseline and Path(args.baseline).is_file():

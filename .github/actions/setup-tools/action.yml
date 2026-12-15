@@ -1,13 +1,17 @@
 # Installs the tools the Makefile expects, at the versions used locally:
 # Verilator (built from source, cached), the xPack RISC-V GCC in tools/, and
 # a .venv with yowasp-yosys and ciel. With `pdk: true` it also fetches the
-# sky130_fd_sc_hd library into pdk/ (cached).
+# sky130_fd_sc_hd library into pdk/ (cached); with `sta: true` it builds
+# OpenSTA into ~/opensta (cached, needs OPENSTA_COMMIT in the environment).
 name: Set up Quetzal tools
 description: Verilator, RISC-V GCC, Python venv and (optionally) the sky130 PDK
 
 inputs:
   pdk:
     description: Also fetch the sky130 PDK (needed for synthesis)
+    default: "false"
+  sta:
+    description: Also build OpenSTA (needed for timing and power)
     default: "false"
 
 runs:
@@ -84,3 +88,26 @@ runs:
       run: |
         .venv/bin/ciel enable --pdk-family sky130 --pdk-root "$PWD/pdk" \
           -l sky130_fd_sc_hd "$SKY130_VERSION"
+
+    - name: Cache OpenSTA
+      if: inputs.sta == 'true'
+      id: cache-sta
+      uses: actions/cache@v4
+      with:
+        path: ~/opensta
+        key: opensta-${{ env.OPENSTA_COMMIT }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Build OpenSTA
+      if: inputs.sta == 'true' && steps.cache-sta.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        sudo apt-get install -y -qq --no-install-recommends \
+          cmake automake libtool tcl-dev swig libeigen3-dev
+        .github/scripts/build-opensta.sh "$HOME/opensta"
+
+    - name: Add OpenSTA to PATH
+      if: inputs.sta == 'true'
+      shell: bash
+      run: |
+        echo "$HOME/opensta/bin" >> "$GITHUB_PATH"
+        "$HOME/opensta/bin/sta" -version
