@@ -51,8 +51,6 @@ package qz_pkg;
 
     localparam logic [11:0] CSR_TOHOST = 12'h51E;
 
-    // addi x0, x0, 0
-    localparam logic [31:0] INSTR_NOP = {12'd0, 5'd0, FNC_ADD_SUB, 5'd0, OPC_ARI_ITYPE};
 
     // ------------------------------------------------------------ datapath
     typedef enum logic [3:0] {

@@ -1,17 +1,27 @@
-// Quetzal RV32I core: 3-stage pipeline.
+// Quetzal RV32I core: classic 5-stage pipeline.
 //
-//   IF  - PC drives the instruction cache; the instruction arrives next cycle.
-//   EX  - decode, register read (with forwarding from WB), ALU, branch
-//         decision, and the data-cache request for loads/stores.
-//   WB  - load data returns; result written to the register file.
+//   IF  - PC drives the instruction cache; the branch target buffer is looked
+//         up with the same PC. The instruction arrives at the next advance.
+//   ID  - decode, immediate, register read (bypassed from WB), and load-use
+//         hazard detection.
+//   EX  - operand forwarding from MEM and WB, ALU, branch decision, redirect
+//         on a misprediction, predictor training, store alignment.
+//   MEM - data-cache request from registered address and data. Load data
+//         arrives at the next advance.
+//   WB  - load extraction and register write.
+//
+// The whole pipeline advances only when !stall (a cache is busy). Hazards:
+//   - ALU results forward MEM -> EX and WB -> EX; WB also bypasses into ID.
+//   - A load followed by a use holds IF/ID for one cycle (a bubble in EX),
+//     then forwards from WB.
+//   - Branches and jumps resolve in EX. On a misprediction the instruction
+//     in ID and the one being fetched are squashed (2 slots) and fetch
+//     restarts at the correct PC.
 //
 // Branch prediction (BP_ENTRIES > 0): a direct-mapped branch target buffer
-// with a 2-bit saturating counter per entry is looked up with the PC being
-// fetched; on a predicted-taken hit, fetch continues at the stored target.
-// Branches and jumps resolve in EX; on a misprediction the instruction
-// fetched behind them is replaced with a NOP and fetch is redirected. With
-// BP_ENTRIES = 0 every branch/jump is predicted not taken.
-// Everything advances only when !stall (a cache is busy).
+// with a 2-bit saturating counter per entry; on a predicted-taken hit, fetch
+// continues at the stored target. With BP_ENTRIES = 0 every branch/jump is
+// predicted not taken.
 module qz_core
     import qz_pkg::*;
 #(
@@ -35,90 +45,200 @@ module qz_core
     output logic [31:0] csr          // value written to CSR tohost (0x51E), else 0
 );
 
+    // Signals that cross stages, declared up front.
+    logic        mispredict;         // EX: redirect fetch, squash ID and IF
+    logic [31:0] redirect_pc;
+    logic        hold;               // ID: load-use hazard, freeze IF and ID
+    logic        advance_if;         // IF/ID move forward this cycle
+
+    assign advance_if = !stall && !hold;
+
     // ================================================================ IF
     logic [31:0] pc, pc_next;
-
-    always_ff @(posedge clk) begin
-        if (reset)       pc <= RESET_PC;
-        else if (!stall) pc <= pc_next;
-    end
-
-    assign icache_addr = pc;
-    assign icache_re   = !stall;
-
-    // Prediction for the PC being fetched.
     logic        pred_taken;
     logic [31:0] pred_target;
 
-    // ================================================================ EX
-    // Pipeline state between stages (written when !stall).
-    logic [31:0] ex_pc;
-    logic        ex_pred_taken;
-    logic [31:0] ex_pred_target;
-    logic [31:0] wb_pc, wb_inst, wb_alu_out;
-    logic        wb_reg_wen, wb_kill_next;
-    wb_sel_e     wb_sel;
-    logic [31:0] wb_data;
-
-    // Instruction in EX. While stalled, EX shows the WB instruction (the core
-    // issues nothing while stalled, so this is harmless). After a
-    // misprediction, the next instruction is squashed.
-    logic [31:0] ex_inst;
-    logic        ex_valid;
-    assign ex_valid = !wb_kill_next;
     always_comb begin
-        if (stall)             ex_inst = wb_inst;
-        else if (wb_kill_next) ex_inst = INSTR_NOP;
-        else                   ex_inst = icache_dout;
+        if (mispredict)      pc_next = redirect_pc;
+        else if (pred_taken) pc_next = pred_target;
+        else                 pc_next = pc + 32'd4;
     end
 
-    logic        pc_sel, reg_wen, a_sel, b_sel, mem_write, mem_read, csr_we, csr_imm;
-    imm_sel_e    imm_sel;
-    alu_op_e     alu_op;
-    wb_sel_e     ex_wb_sel;
+    always_ff @(posedge clk) begin
+        if (reset)                         pc <= RESET_PC;
+        else if (advance_if)               pc <= pc_next;   // hold is never set with mispredict
+    end
+
+    assign icache_addr = pc;
+    assign icache_re   = advance_if;
+
+    // What the instruction now being fetched will need in ID. f_kill marks a
+    // fetch that turned out to be on the wrong path (or no fetch at all).
+    logic [31:0] f_pc, f_pred_target;
+    logic        f_pred_taken, f_kill;
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            f_pc          <= '0;
+            f_pred_taken  <= 1'b0;
+            f_pred_target <= '0;
+            f_kill        <= 1'b1;
+        end else if (!stall && mispredict) begin
+            f_kill        <= 1'b1;               // this cycle's fetch is wrong-path
+        end else if (advance_if) begin
+            f_pc          <= pc;
+            f_pred_taken  <= pred_taken;
+            f_pred_target <= pred_target;
+            f_kill        <= 1'b0;
+        end
+    end
+
+    // ================================================================ ID
+    logic [31:0] id_inst, id_pc;
+    logic        id_valid;
+    assign id_inst  = icache_dout;
+    assign id_pc    = f_pc;
+    assign id_valid = !f_kill;
+
+    logic        id_pc_sel, id_reg_wen, id_a_sel, id_b_sel, id_mem_write, id_mem_read;
+    logic        id_csr_we, id_csr_imm;
+    imm_sel_e    id_imm_sel;
+    alu_op_e     id_alu_op;
+    wb_sel_e     id_wb_sel;
 
     qz_control u_control (
-        .inst      (ex_inst),
-        .pc_sel    (pc_sel),
-        .reg_wen   (reg_wen),
-        .a_sel     (a_sel),
-        .b_sel     (b_sel),
-        .mem_write (mem_write),
-        .mem_read  (mem_read),
-        .csr_we    (csr_we),
-        .csr_imm   (csr_imm),
-        .imm_sel   (imm_sel),
-        .alu_op    (alu_op),
-        .wb_sel    (ex_wb_sel)
+        .inst      (id_inst),
+        .pc_sel    (id_pc_sel),
+        .reg_wen   (id_reg_wen),
+        .a_sel     (id_a_sel),
+        .b_sel     (id_b_sel),
+        .mem_write (id_mem_write),
+        .mem_read  (id_mem_read),
+        .csr_we    (id_csr_we),
+        .csr_imm   (id_csr_imm),
+        .imm_sel   (id_imm_sel),
+        .alu_op    (id_alu_op),
+        .wb_sel    (id_wb_sel)
     );
 
-    logic [31:0] imm;
-    qz_imm_gen u_imm_gen (.inst(ex_inst), .imm_sel(imm_sel), .imm(imm));
+    logic [31:0] id_imm;
+    qz_imm_gen u_imm_gen (.inst(id_inst), .imm_sel(id_imm_sel), .imm(id_imm));
 
-    logic [4:0]  rs1, rs2, wb_rd;
+    logic [4:0]  id_rs1, id_rs2;
     logic [31:0] rf_rdata1, rf_rdata2;
-    assign rs1   = ex_inst[19:15];
-    assign rs2   = ex_inst[24:20];
-    assign wb_rd = wb_inst[11:7];
+    assign id_rs1 = id_inst[19:15];
+    assign id_rs2 = id_inst[24:20];
+
+    // WB stage (declared here for the register file and bypass).
+    logic        wb_valid, wb_reg_wen;
+    logic [31:0] wb_result, wb_data;
+    wb_sel_e     wb_sel;
+    logic [4:0]  wb_rd;
+    logic [2:0]  wb_funct3;
+    logic        wb_writes_rd;
+    assign wb_writes_rd = wb_valid && wb_reg_wen && (wb_rd != 5'd0);
 
     qz_regfile u_regfile (
         .clk    (clk),
         .reset  (reset),
-        .wen    (wb_reg_wen),
+        .wen    (wb_writes_rd && !stall),
         .waddr  (wb_rd),
         .wdata  (wb_data),
-        .raddr1 (rs1),
-        .raddr2 (rs2),
+        .raddr1 (id_rs1),
+        .raddr2 (id_rs2),
         .rdata1 (rf_rdata1),
         .rdata2 (rf_rdata2)
     );
 
-    // Forward the WB result to EX when it writes a register EX reads.
+    // The register file is written at the end of WB; bypass that value to an
+    // instruction reading the same register in ID.
+    logic [31:0] id_rs1_data, id_rs2_data;
+    assign id_rs1_data = (wb_writes_rd && wb_rd == id_rs1) ? wb_data : rf_rdata1;
+    assign id_rs2_data = (wb_writes_rd && wb_rd == id_rs2) ? wb_data : rf_rdata2;
+
+    // Which source registers the instruction really reads (so LUI, JAL, etc.
+    // don't cause false load-use stalls).
+    logic [6:0] id_opcode;
+    logic       id_uses_rs1, id_uses_rs2;
+    assign id_opcode   = id_inst[6:0];
+    assign id_uses_rs1 = id_opcode inside {OPC_JALR, OPC_BRANCH, OPC_LOAD, OPC_STORE,
+                                           OPC_ARI_ITYPE, OPC_ARI_RTYPE}
+                         || (id_opcode == OPC_CSR && !id_csr_imm);
+    assign id_uses_rs2 = id_opcode inside {OPC_BRANCH, OPC_STORE, OPC_ARI_RTYPE};
+
+    // ================================================================ EX
+    // ID/EX pipeline register.
+    logic        ex_valid, ex_pc_sel, ex_reg_wen, ex_a_sel, ex_b_sel;
+    logic        ex_mem_write, ex_mem_read, ex_csr_we, ex_csr_imm;
+    alu_op_e     ex_alu_op;
+    wb_sel_e     ex_wb_sel;
+    logic [31:0] ex_inst, ex_pc, ex_imm, ex_rs1_val, ex_rs2_val;
+    logic        ex_pred_taken;
+    logic [31:0] ex_pred_target;
+    logic        ex_uses_rs1, ex_uses_rs2;
+
+    // Load-use: a load in EX whose result the instruction in ID needs.
+    logic [4:0] ex_rd;
+    assign ex_rd = ex_inst[11:7];
+    assign hold  = ex_valid && ex_mem_read && (ex_rd != 5'd0) && id_valid && !mispredict &&
+                   ((id_uses_rs1 && id_rs1 == ex_rd) || (id_uses_rs2 && id_rs2 == ex_rd));
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            ex_valid <= 1'b0;
+        end else if (!stall) begin
+            // A bubble on a load-use hold or when ID holds a squashed instruction.
+            ex_valid <= id_valid && !hold && !mispredict;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (!stall) begin
+            ex_pc_sel      <= id_pc_sel;
+            ex_reg_wen     <= id_reg_wen;
+            ex_a_sel       <= id_a_sel;
+            ex_b_sel       <= id_b_sel;
+            ex_mem_write   <= id_mem_write;
+            ex_mem_read    <= id_mem_read;
+            ex_csr_we      <= id_csr_we;
+            ex_csr_imm     <= id_csr_imm;
+            ex_alu_op      <= id_alu_op;
+            ex_wb_sel      <= id_wb_sel;
+            ex_inst        <= id_inst;
+            ex_pc          <= id_pc;
+            ex_imm         <= id_imm;
+            ex_rs1_val     <= id_rs1_data;
+            ex_rs2_val     <= id_rs2_data;
+            ex_pred_taken  <= f_pred_taken;
+            ex_pred_target <= f_pred_target;
+            ex_uses_rs1    <= id_uses_rs1;
+            ex_uses_rs2    <= id_uses_rs2;
+        end
+    end
+
+    // MEM stage (declared here for forwarding).
+    logic        mem_valid, mem_reg_wen, mem_mem_read, mem_mem_write;
+    logic [31:0] mem_result;
+    logic [4:0]  mem_rd;
+    logic [2:0]  mem_funct3;
+    logic        mem_fwd_ok;
+    // A load in MEM has no data yet; the load-use hold guarantees EX never
+    // needs it.
+    assign mem_fwd_ok = mem_valid && mem_reg_wen && !mem_mem_read && (mem_rd != 5'd0);
+
+    logic [4:0]  ex_rs1, ex_rs2;
     logic [31:0] rs1_data, rs2_data;
-    logic        wb_writes_rd;
-    assign wb_writes_rd = wb_reg_wen && (wb_rd != 5'd0);
-    assign rs1_data = (wb_writes_rd && wb_rd == rs1) ? wb_data : rf_rdata1;
-    assign rs2_data = (wb_writes_rd && wb_rd == rs2) ? wb_data : rf_rdata2;
+    assign ex_rs1 = ex_inst[19:15];
+    assign ex_rs2 = ex_inst[24:20];
+
+    always_comb begin
+        if (mem_fwd_ok && mem_rd == ex_rs1)        rs1_data = mem_result;
+        else if (wb_writes_rd && wb_rd == ex_rs1)  rs1_data = wb_data;
+        else                                       rs1_data = ex_rs1_val;
+        if (mem_fwd_ok && mem_rd == ex_rs2)        rs2_data = mem_result;
+        else if (wb_writes_rd && wb_rd == ex_rs2)  rs2_data = wb_data;
+        else                                       rs2_data = ex_rs2_val;
+    end
 
     // Branch decision.
     logic [2:0] funct3;
@@ -142,27 +262,22 @@ module qz_core
     // ALU. Branch and jump targets are computed here too (PC + immediate).
     logic [31:0] alu_out;
     qz_alu u_alu (
-        .a   (a_sel ? ex_pc : rs1_data),
-        .b   (b_sel ? imm   : rs2_data),
-        .op  (alu_op),
+        .a   (ex_a_sel ? ex_pc  : rs1_data),
+        .b   (ex_b_sel ? ex_imm : rs2_data),
+        .op  (ex_alu_op),
         .out (alu_out)
     );
 
     // Resolve: compare what happened with what was predicted at fetch.
-    logic is_cti, actual_taken, mispredict;
-    assign is_cti       = is_branch || pc_sel;
-    assign actual_taken = pc_sel || branch_taken;
+    logic is_cti, actual_taken;
+    assign is_cti       = is_branch || ex_pc_sel;
+    assign actual_taken = ex_pc_sel || branch_taken;
     assign mispredict   = ex_valid && ((actual_taken != ex_pred_taken) ||
                                        (actual_taken && alu_out != ex_pred_target));
+    assign redirect_pc  = actual_taken ? alu_out : ex_pc + 32'd4;
 
-    always_comb begin
-        if (mispredict)      pc_next = actual_taken ? alu_out : ex_pc + 32'd4;
-        else if (pred_taken) pc_next = pred_target;
-        else                 pc_next = pc + 32'd4;
-    end
-
-    // Branch target buffer + 2-bit counters, trained by every branch and
-    // jump as it leaves EX.
+    // Branch target buffer + 2-bit counters: looked up with the fetch PC,
+    // trained by every branch and jump as it leaves EX.
     if (BP_ENTRIES > 0) begin : g_bp
         localparam int IDX = $clog2(BP_ENTRIES);
         localparam int TAG = 30 - IDX;
@@ -208,87 +323,121 @@ module qz_core
         assign pred_target = '0;
     end
 
-    // Data-cache request. Issued once, in the cycle the instruction leaves
-    // EX: while stalled, EX shows the WB instruction, and re-issuing that
-    // could load from a wrong address (e.g. lw a0, 0(a0) re-run with the new
-    // a0).
-    logic [3:0] store_mask;
+    // Result for MEM/WB (and forwarding): jumps write PC + 4.
+    logic [31:0] ex_result;
+    assign ex_result = (ex_wb_sel == WB_PC4) ? ex_pc + 32'd4 : alu_out;
 
+    // Store data and byte mask, registered into MEM.
+    logic [3:0]  ex_store_mask;
+    logic [31:0] ex_store_data;
     qz_store_align u_store_align (
         .funct3   (funct3),
         .addr_low (alu_out[1:0]),
         .data     (rs2_data),
-        .mask     (store_mask),
-        .wdata    (dcache_din)
+        .mask     (ex_store_mask),
+        .wdata    (ex_store_data)
     );
 
-    assign dcache_addr = {alu_out[31:2], 2'b00};
-    assign dcache_re   = mem_read && !stall;
-    assign dcache_we   = (mem_write && !stall) ? store_mask : 4'b0000;
-
     // CSR: only writes to tohost are implemented.
-    logic [31:0] csr_wdata;
-    assign csr_wdata = csr_imm ? {27'b0, rs1} : rs1_data;
-    assign csr       = (csr_we && ex_inst[31:20] == CSR_TOHOST) ? csr_wdata : 32'b0;
+    logic        ex_tohost;
+    logic [31:0] ex_csr_wdata;
+    assign ex_tohost    = ex_csr_we && ex_inst[31:20] == CSR_TOHOST;
+    assign ex_csr_wdata = ex_csr_imm ? {27'b0, ex_rs1} : rs1_data;
 
-    // ================================================================ EX -> WB
+    // ================================================================ MEM
+    logic [3:0]  mem_store_mask;
+    logic [31:0] mem_store_data, mem_csr_wdata;
+    wb_sel_e     mem_wb_sel;
+    logic        mem_tohost;
+
     always_ff @(posedge clk) begin
         if (reset) begin
-            ex_pc          <= '0;
-            ex_pred_taken  <= 1'b0;
-            ex_pred_target <= '0;
-            wb_pc        <= '0;
-            wb_inst      <= '0;
-            wb_alu_out   <= '0;
-            wb_sel       <= WB_ALU;
-            wb_reg_wen   <= 1'b0;
-            wb_kill_next <= 1'b0;
+            mem_valid <= 1'b0;
         end else if (!stall) begin
-            ex_pc          <= pc;
-            ex_pred_taken  <= pred_taken;
-            ex_pred_target <= pred_target;
-            wb_pc        <= ex_pc;
-            wb_inst      <= ex_inst;
-            wb_alu_out   <= alu_out;
-            wb_sel       <= ex_wb_sel;
-            wb_reg_wen   <= reg_wen;
-            wb_kill_next <= mispredict;
+            mem_valid <= ex_valid;
         end
     end
 
-    // ================================================================ WB
-    logic [31:0] load_data;
+    always_ff @(posedge clk) begin
+        if (!stall) begin
+            mem_rd         <= ex_rd;
+            mem_funct3     <= funct3;
+            mem_result     <= ex_result;
+            mem_reg_wen    <= ex_reg_wen;
+            mem_mem_read   <= ex_mem_read;
+            mem_mem_write  <= ex_mem_write;
+            mem_wb_sel     <= ex_wb_sel;
+            mem_store_mask <= ex_store_mask;
+            mem_store_data <= ex_store_data;
+            mem_tohost     <= ex_tohost;
+            mem_csr_wdata  <= ex_csr_wdata;
+        end
+    end
 
+    // Data-cache request, issued once: in the cycle the instruction leaves MEM.
+    assign dcache_addr = {mem_result[31:2], 2'b00};
+    assign dcache_din  = mem_store_data;
+    assign dcache_re   = mem_valid && mem_mem_read && !stall;
+    assign dcache_we   = (mem_valid && mem_mem_write && !stall) ? mem_store_mask : 4'b0000;
+
+    // ================================================================ WB
+    logic        wb_tohost;
+    logic [31:0] wb_csr_wdata;
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            wb_valid <= 1'b0;
+        end else if (!stall) begin
+            wb_valid <= mem_valid;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (!stall) begin
+            wb_rd        <= mem_rd;
+            wb_funct3    <= mem_funct3;
+            wb_result    <= mem_result;
+            wb_reg_wen   <= mem_reg_wen;
+            wb_sel       <= mem_wb_sel;
+            wb_tohost    <= mem_tohost;
+            wb_csr_wdata <= mem_csr_wdata;
+        end
+    end
+
+    logic [31:0] load_data;
     qz_load_ext u_load_ext (
         .word     (dcache_dout),
-        .addr_low (wb_alu_out[1:0]),
-        .funct3   (wb_inst[14:12]),
+        .addr_low (wb_result[1:0]),
+        .funct3   (wb_funct3),
         .out      (load_data)
     );
 
-    always_comb begin
-        unique case (wb_sel)
-            WB_MEM:  wb_data = load_data;
-            WB_PC4:  wb_data = wb_pc + 32'd4;
-            default: wb_data = wb_alu_out;
-        endcase
-    end
+    assign wb_data = (wb_sel == WB_MEM) ? load_data : wb_result;
+
+    // tohost is reported from WB, after every older instruction has finished.
+    assign csr = (wb_valid && wb_tohost) ? wb_csr_wdata : 32'b0;
 
     // ================================================================ checks
 `ifndef SYNTHESIS
     store_mask_ok: assert property (@(posedge clk) disable iff (reset)
-        (|dcache_we) |-> (funct3 == FNC_SW ? dcache_we == 4'b1111 :
-                          funct3 == FNC_SH ? dcache_we inside {4'b0011, 4'b1100} :
-                                             $onehot(dcache_we)))
-        else $error("bad store mask %b for funct3 %0d", dcache_we, funct3);
+        (|dcache_we) |-> (mem_funct3 == FNC_SW ? dcache_we == 4'b1111 :
+                          mem_funct3 == FNC_SH ? dcache_we inside {4'b0011, 4'b1100} :
+                                                      $onehot(dcache_we)))
+        else $error("bad store mask %b for funct3 %0d", dcache_we, mem_funct3);
 
     lb_sign_ext_ok: assert property (@(posedge clk) disable iff (reset)
-        (wb_sel == WB_MEM && wb_inst[14:12] == FNC_LB) |-> (wb_data[31] == wb_data[7]))
+        (wb_valid && wb_sel == WB_MEM && wb_funct3 == FNC_LB) |-> (wb_data[31] == wb_data[7]))
         else $error("lb not sign-extended: wb_data = 0x%h", wb_data);
 
     lh_sign_ext_ok: assert property (@(posedge clk) disable iff (reset)
-        (wb_sel == WB_MEM && wb_inst[14:12] == FNC_LH) |-> (wb_data[31] == wb_data[15]))
+        (wb_valid && wb_sel == WB_MEM && wb_funct3 == FNC_LH) |-> (wb_data[31] == wb_data[15]))
         else $error("lh not sign-extended: wb_data = 0x%h", wb_data);
+
+    // EX must never need a load that is still in MEM (the hold prevents it).
+    no_load_in_mem_fwd: assert property (@(posedge clk) disable iff (reset)
+        (ex_valid && mem_valid && mem_mem_read && mem_rd != 5'd0) |->
+        !((ex_uses_rs1 && mem_rd == ex_rs1) || (ex_uses_rs2 && mem_rd == ex_rs2)))
+        else $error("load-use hazard reached EX: rd x%0d", mem_rd);
 `endif
 
 endmodule

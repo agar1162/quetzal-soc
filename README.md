@@ -51,7 +51,7 @@ Add RTL files to `rtl/filelist.f`. Add your own programs as
 | File | What |
 |---|---|
 | `qz_pkg.sv` | Opcodes, funct3 codes, ALU ops, memory bus widths |
-| `qz_core.sv` | 3-stage pipeline (IF, EX, WB): forwarding from WB, branches resolved in EX, stalls on cache misses |
+| `qz_core.sv` | 5-stage pipeline (IF, ID, EX, MEM, WB): forwarding MEM/WB -> EX, one-cycle load-use stall, branches resolved in EX with a BTB, stalls on cache misses |
 | `qz_control.sv` | Instruction decoder and ALU-op decoder |
 | `qz_imm_gen.sv`, `qz_alu.sv`, `qz_regfile.sv` | Immediates, ALU, 32 x 32 register file |
 | `qz_store_align.sv`, `qz_load_ext.sv` | Sub-word store placement and load extension |

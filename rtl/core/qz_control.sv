@@ -1,4 +1,4 @@
-// Main decoder: control signals and ALU operation for the instruction in EX.
+// Main decoder: control signals and ALU operation for the instruction in ID.
 module qz_control
     import qz_pkg::*;
 (
