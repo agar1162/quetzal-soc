@@ -63,8 +63,14 @@ module qz_cache
     typedef enum logic [1:0] { WB_EMPTY, WB_REQ, WB_DATA } wb_state_e;
 
     // ------------------------------------------------------------ request
-    logic        accept;
-    assign accept = cpu_req_valid && cpu_advance;
+    // accept: this cycle's request is taken (checked next cycle).
+    // capture: a request may be taken; the request registers and SRAMs use
+    // this instead, because it comes from registers only (cpu_req_valid can
+    // depend on the address itself, e.g. the MMIO decode). Capturing or
+    // reading for a request that turns out not to be ours is harmless.
+    logic        accept, capture;
+    assign accept  = cpu_req_valid && cpu_advance;
+    assign capture = cpu_req_pending && cpu_advance;
 
     // The request being checked (captured when accepted).
     logic        lookup;                 // a request was accepted last cycle
@@ -108,7 +114,7 @@ module qz_cache
     sram22_64x32m4w8 u_meta (
         .clk   (clk),
         .rstb  (~reset),
-        .ce    (accept || meta_we),
+        .ce    (capture || meta_we),
         .we    (meta_we),
         .wmask (4'b1111),
         .addr  (meta_we ? q_index : cpu_req_addr[9:4]),
@@ -120,7 +126,7 @@ module qz_cache
         sram22_256x32m4w8 u_data (
             .clk   (clk),
             .rstb  (~reset),
-            .ce    (accept || data_we[b]),
+            .ce    (capture || data_we[b]),
             .we    (data_we[b]),
             .wmask (data_wmask[b]),
             .addr  (|data_we ? data_wrow : cpu_req_addr[9:2]),
@@ -217,7 +223,7 @@ module qz_cache
     end
 
     always_ff @(posedge clk) begin
-        if (accept) begin
+        if (capture) begin
             {q_tag, q_index, q_word} <= cpu_req_addr;
             q_data  <= cpu_req_data;
             q_write <= cpu_req_write;
@@ -240,12 +246,16 @@ module qz_cache
 `ifndef SYNTHESIS
     // The SRAM port is never asked to read and write in the same cycle.
     no_port_conflict: assert property (@(posedge clk) disable iff (reset)
-        accept |-> !(meta_we || |data_we))
+        capture |-> !(meta_we || |data_we))
         else $error("cache SRAM read and write in the same cycle");
 
     no_accept_when_busy: assert property (@(posedge clk) disable iff (reset)
-        cpu_busy |-> !accept)
+        cpu_busy |-> !capture)
         else $error("cache request accepted while busy");
+
+    valid_implies_pending: assert property (@(posedge clk) disable iff (reset)
+        cpu_req_valid |-> cpu_req_pending)
+        else $error("cpu_req_valid without cpu_req_pending");
 `endif
 
 endmodule
