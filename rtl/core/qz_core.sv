@@ -73,7 +73,7 @@ module qz_core
 
     always_ff @(posedge clk) begin
         if (reset)                         pc <= RESET_PC;
-        else if (advance_if)               pc <= pc_next;   // hold is never set with mispredict
+        else if (advance_if)               pc <= pc_next;
     end
 
     assign icache_addr = pc;
@@ -187,7 +187,10 @@ module qz_core
     // Load-use: a load in EX whose result the instruction in ID needs.
     logic [4:0] ex_rd;
     assign ex_rd = ex_inst[11:7];
-    assign hold  = ex_valid && ex_mem_read && (ex_rd != 5'd0) && id_valid && !mispredict &&
+    // hold never coincides with mispredict (that needs a branch/jump in EX,
+    // this a load), so it doesn't wait for the branch resolution: that keeps
+    // the EX path out of the fetch enables.
+    assign hold  = ex_valid && ex_mem_read && (ex_rd != 5'd0) && id_valid &&
                    ((id_uses_rs1 && id_rs1 == ex_rd) || (id_uses_rs2 && id_rs2 == ex_rd));
 
     always_ff @(posedge clk) begin
@@ -438,6 +441,10 @@ module qz_core
     lh_sign_ext_ok: assert property (@(posedge clk) disable iff (reset)
         (wb_valid && wb_sel == WB_MEM && wb_funct3 == FNC_LH) |-> (wb_data[31] == wb_data[15]))
         else $error("lh not sign-extended: wb_data = 0x%h", wb_data);
+
+    hold_not_with_mispredict: assert property (@(posedge clk) disable iff (reset)
+        !(hold && mispredict))
+        else $error("load-use hold and misprediction in the same cycle");
 
     // EX must never need a load that is still in MEM (the hold prevents it).
     no_load_in_mem_fwd: assert property (@(posedge clk) disable iff (reset)
