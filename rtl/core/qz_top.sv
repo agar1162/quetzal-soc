@@ -59,13 +59,13 @@ module qz_top
     logic        icache_re;
     logic [31:0] dcache_addr, dcache_din, dcache_dout;
     logic [3:0]  dcache_we;
-    logic        dcache_re;
+    logic        dcache_re, dcache_pending;
     logic        stall;
 
     qz_core #(.RESET_PC(RESET_PC), .BP_ENTRIES(BP_ENTRIES)) u_core (
         .clk, .reset,
         .icache_addr, .icache_re, .icache_dout,
-        .dcache_addr, .dcache_re, .dcache_we, .dcache_din, .dcache_dout,
+        .dcache_addr, .dcache_re, .dcache_we, .dcache_din, .dcache_pending, .dcache_dout,
         .stall, .csr
     );
 
@@ -74,8 +74,9 @@ module qz_top
     assign is_mmio = (dcache_addr[31:28] == 4'h1);
 
     assign mmio_addr  = dcache_addr;
-    assign mmio_re    = is_mmio && dcache_re;
-    assign mmio_we    = is_mmio && (|dcache_we);
+    // The core's requests are "wanted"; they happen in a cycle without stall.
+    assign mmio_re    = is_mmio && dcache_re && !stall;
+    assign mmio_we    = is_mmio && (|dcache_we) && !stall;
     assign mmio_wstrb = dcache_we;
     assign mmio_wdata = dcache_din;
 
@@ -95,22 +96,23 @@ module qz_top
     assign dcache_dout = mmio_sel_q ? mmio_rdata_q : dc_rdata;
 
     // ------------------------------------------------------------ caches
-    logic                     ic_ready, dc_ready;
+    logic                     ic_busy, dc_busy;
     logic                     ic_mem_req_valid, ic_mem_req_ready, ic_mem_resp_valid;
     logic [MEM_ADDR_BITS-1:0] ic_mem_req_addr;
     logic                     dc_mem_req_valid, dc_mem_req_ready, dc_mem_req_rw, dc_mem_resp_valid;
     logic [MEM_ADDR_BITS-1:0] dc_mem_req_addr;
 
-    assign stall = !ic_ready || !dc_ready;
+    assign stall = ic_busy || dc_busy;
 
     qz_cache u_icache (
         .clk, .reset,
         .cpu_req_valid      (icache_re),
-        .cpu_req_ready      (ic_ready),
+        .cpu_req_pending    (icache_re),
+        .cpu_advance        (!stall),
+        .cpu_busy           (ic_busy),
         .cpu_req_addr       (icache_addr[31:2]),
         .cpu_req_data       (32'b0),
         .cpu_req_write      (4'b0000),
-        .cpu_resp_valid     (),
         .cpu_resp_data      (icache_dout),
         .mem_req_valid      (ic_mem_req_valid),
         .mem_req_ready      (ic_mem_req_ready),
@@ -127,11 +129,12 @@ module qz_top
     qz_cache u_dcache (
         .clk, .reset,
         .cpu_req_valid      ((dcache_re || |dcache_we) && !is_mmio),
-        .cpu_req_ready      (dc_ready),
+        .cpu_req_pending    (dcache_pending),
+        .cpu_advance        (!stall),
+        .cpu_busy           (dc_busy),
         .cpu_req_addr       (dcache_addr[31:2]),
         .cpu_req_data       (dcache_din),
         .cpu_req_write      (dcache_we),
-        .cpu_resp_valid     (),
         .cpu_resp_data      (dc_rdata),
         .mem_req_valid      (dc_mem_req_valid),
         .mem_req_ready      (dc_mem_req_ready),

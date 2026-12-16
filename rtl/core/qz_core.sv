@@ -5,10 +5,16 @@
 //   ID  - decode, immediate, register read (bypassed from WB), and load-use
 //         hazard detection.
 //   EX  - operand forwarding from MEM and WB, ALU, branch decision, redirect
-//         on a misprediction, predictor training, store alignment.
-//   MEM - data-cache request from registered address and data. Load data
-//         arrives at the next advance.
+//         on a misprediction, predictor training. Loads and stores are sent
+//         to the data cache here; its SRAMs take the address at the clock
+//         edge, so the access itself happens in MEM.
+//   MEM - the data cache checks the tag; load data arrives during MEM and
+//         is registered into WB.
 //   WB  - load extraction and register write.
+//
+// Caches: requests are "wanted" signals (icache_re, dcache_re/we); the top
+// level accepts them only when !stall. Hits take one cycle, so the pipeline
+// stalls only on misses and write-buffer waits.
 //
 // The whole pipeline advances only when !stall (a cache is busy). Hazards:
 //   - ALU results forward MEM -> EX and WB -> EX; WB also bypasses into ID.
@@ -39,6 +45,7 @@ module qz_core
     output logic        dcache_re,
     output logic [3:0]  dcache_we,   // byte write mask
     output logic [31:0] dcache_din,
+    output logic        dcache_pending,  // EX holds a load or store (from registers only)
     input  logic [31:0] dcache_dout,
 
     input  logic        stall,
@@ -70,7 +77,7 @@ module qz_core
     end
 
     assign icache_addr = pc;
-    assign icache_re   = advance_if;
+    assign icache_re   = !hold;              // accepted by the cache when !stall
 
     // What the instruction now being fetched will need in ID. f_kill marks a
     // fetch that turned out to be on the wrong path (or no fetch at all).
@@ -217,7 +224,7 @@ module qz_core
     end
 
     // MEM stage (declared here for forwarding).
-    logic        mem_valid, mem_reg_wen, mem_mem_read, mem_mem_write;
+    logic        mem_valid, mem_reg_wen, mem_mem_read;
     logic [31:0] mem_result;
     logic [4:0]  mem_rd;
     logic [2:0]  mem_funct3;
@@ -338,6 +345,13 @@ module qz_core
         .wdata    (ex_store_data)
     );
 
+    // Data-cache request from EX (accepted by the cache when !stall).
+    assign dcache_addr    = {alu_out[31:2], 2'b00};
+    assign dcache_din     = ex_store_data;
+    assign dcache_pending = ex_valid && (ex_mem_read || ex_mem_write);
+    assign dcache_re      = ex_valid && ex_mem_read;
+    assign dcache_we      = (ex_valid && ex_mem_write) ? ex_store_mask : 4'b0000;
+
     // CSR: only writes to tohost are implemented.
     logic        ex_tohost;
     logic [31:0] ex_csr_wdata;
@@ -345,8 +359,7 @@ module qz_core
     assign ex_csr_wdata = ex_csr_imm ? {27'b0, ex_rs1} : rs1_data;
 
     // ================================================================ MEM
-    logic [3:0]  mem_store_mask;
-    logic [31:0] mem_store_data, mem_csr_wdata;
+    logic [31:0] mem_csr_wdata;
     wb_sel_e     mem_wb_sel;
     logic        mem_tohost;
 
@@ -365,24 +378,16 @@ module qz_core
             mem_result     <= ex_result;
             mem_reg_wen    <= ex_reg_wen;
             mem_mem_read   <= ex_mem_read;
-            mem_mem_write  <= ex_mem_write;
             mem_wb_sel     <= ex_wb_sel;
-            mem_store_mask <= ex_store_mask;
-            mem_store_data <= ex_store_data;
             mem_tohost     <= ex_tohost;
             mem_csr_wdata  <= ex_csr_wdata;
         end
     end
 
-    // Data-cache request, issued once: in the cycle the instruction leaves MEM.
-    assign dcache_addr = {mem_result[31:2], 2'b00};
-    assign dcache_din  = mem_store_data;
-    assign dcache_re   = mem_valid && mem_mem_read && !stall;
-    assign dcache_we   = (mem_valid && mem_mem_write && !stall) ? mem_store_mask : 4'b0000;
 
     // ================================================================ WB
     logic        wb_tohost;
-    logic [31:0] wb_csr_wdata;
+    logic [31:0] wb_csr_wdata, wb_mem_word;
 
     always_ff @(posedge clk) begin
         if (reset) begin
@@ -401,12 +406,13 @@ module qz_core
             wb_sel       <= mem_wb_sel;
             wb_tohost    <= mem_tohost;
             wb_csr_wdata <= mem_csr_wdata;
+            wb_mem_word  <= dcache_dout;     // load data, valid during MEM
         end
     end
 
     logic [31:0] load_data;
     qz_load_ext u_load_ext (
-        .word     (dcache_dout),
+        .word     (wb_mem_word),
         .addr_low (wb_result[1:0]),
         .funct3   (wb_funct3),
         .out      (load_data)
@@ -420,10 +426,10 @@ module qz_core
     // ================================================================ checks
 `ifndef SYNTHESIS
     store_mask_ok: assert property (@(posedge clk) disable iff (reset)
-        (|dcache_we) |-> (mem_funct3 == FNC_SW ? dcache_we == 4'b1111 :
-                          mem_funct3 == FNC_SH ? dcache_we inside {4'b0011, 4'b1100} :
-                                                      $onehot(dcache_we)))
-        else $error("bad store mask %b for funct3 %0d", dcache_we, mem_funct3);
+        (|dcache_we) |-> (funct3 == FNC_SW ? dcache_we == 4'b1111 :
+                          funct3 == FNC_SH ? dcache_we inside {4'b0011, 4'b1100} :
+                                             $onehot(dcache_we)))
+        else $error("bad store mask %b for funct3 %0d", dcache_we, funct3);
 
     lb_sign_ext_ok: assert property (@(posedge clk) disable iff (reset)
         (wb_valid && wb_sel == WB_MEM && wb_funct3 == FNC_LB) |-> (wb_data[31] == wb_data[7]))

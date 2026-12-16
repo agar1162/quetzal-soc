@@ -10,8 +10,8 @@ on:
   workflow_dispatch:
     inputs:
       coremark_iters:
-        description: CoreMark iterations (10 has a known-good checksum)
-        default: "10"
+        description: CoreMark iterations (needs >= 10 M cycles to be a valid run)
+        default: "20"
       clock_period_ns:
         description: Synthesis target clock period (ns)
         default: "10"

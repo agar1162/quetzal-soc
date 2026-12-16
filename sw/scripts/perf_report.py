@@ -95,9 +95,18 @@ def coremark(logs_dir):
         m = re.search(r"\[0\]crcfinal\s*:\s*(0x[0-9a-fA-F]+)", log)
         if m:
             out["crcfinal"] = m.group(1).lower()
-        # Correct results for the default 10 iterations.
+        # CoreMark checks its list/matrix/state CRCs for any iteration count
+        # and prints "ERROR! ... crc" on a mismatch; it also flags runs that
+        # are too short to be valid. crcfinal is only known for 10 iterations.
+        errors = re.findall(r"^.*ERROR!.*$", log, re.M)
+        if errors:
+            out["errors"] = errors
+        out["valid"] = "Correct operation validated" in log and not errors
+        crc_errors = [e for e in errors if "crc" in e.lower()]
         if out.get("iterations") == 10 and "crcfinal" in out:
-            out["crc_ok"] = out["crcfinal"] == "0xfcaf"
+            out["crc_ok"] = out["crcfinal"] == "0xfcaf" and not crc_errors
+        elif "crcfinal" in out:
+            out["crc_ok"] = not crc_errors and "seedcrc" in log
     return out
 
 
@@ -280,7 +289,9 @@ def summary_md(m, base):
     row("Dhrystone cycles / run", d.get("cycles_per_run"), bd.get("cycles_per_run"), True)
     row("CoreMark/MHz", c.get("coremark_per_mhz"), bc.get("coremark_per_mhz"))
     if "crc_ok" in c:
-        lines.append(f"| CoreMark result check | {'✅ crcfinal ' + c['crcfinal'] if c['crc_ok'] else '❌ crcfinal ' + c['crcfinal'] + ' (want 0xfcaf)'} |")
+        lines.append(f"| CoreMark result check | {'✅ CRCs validated (crcfinal ' + c['crcfinal'] + ')' if c['crc_ok'] else '❌ ' + '; '.join(c.get('errors', [])[:2] or ['crcfinal ' + c['crcfinal'] + ' (want 0xfcaf)'])} |")
+    if c.get("errors") and c.get("crc_ok"):
+        lines.append(f"| CoreMark run validity | ⚠️ {c['errors'][0].strip()} |")
     row("Area (µm², sky130_fd_sc_hd)", s.get("area_um2"), bs.get("area_um2"), True)
     row("  of which sequential (µm²)", s.get("sequential_area_um2"), bs.get("sequential_area_um2"), True)
     row("Cells", s.get("cells"), bs.get("cells"), True)
@@ -364,8 +375,8 @@ def summary_md(m, base):
         lines += ["", "</details>", ""]
 
     lines += ["Benchmarks run in Verilator with a nominal 1 MHz clock, so per-second "
-              "figures are per-MHz figures. CoreMark runs too briefly in simulation to be a "
-              "valid published score. Area excludes routing; it is the Yosys cell-area sum. "
+              "figures are per-MHz figures. CoreMark runs at least the 10 M cycles it requires "
+              "(20 iterations by default). Area excludes routing; it is the Yosys cell-area sum. "
               "Timing and power are from OpenSTA on the synthesized netlist with an ideal clock "
               "and no wires, so they are optimistic (no clock-tree or wire power). Fmax comes "
               "from internal register/SRAM paths; I/O paths assume 20% of the cycle outside "

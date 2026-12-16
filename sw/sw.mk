@@ -58,10 +58,11 @@ $(SW_BUILD)/dhrystone.elf: $(wildcard $(DHRY_DIR)/*.c $(DHRY_DIR)/*.h) $(CRT_SRC
 	$(CC) $(CFLAGS) $(DHRY_FLAGS) $(wildcard $(DHRY_DIR)/*.c) $(CRT_SRCS) $(LDFLAGS) -o $@
 
 # --- CoreMark --------------------------------------------------------------
-# A valid CoreMark run needs >= 10 s; simulation is far too slow for that, so
-# expect the "Must execute for at least 10 secs" warning. Iterations/Sec in
-# the output is CoreMark/MHz (ticks are cycles at a nominal 1 MHz).
-COREMARK_ITERS ?= 10
+# CoreMark insists on >= 10 s of run time; ticks are cycles at a nominal
+# 1 MHz, so that means >= 10 M cycles. 20 iterations keeps a margin down to a
+# CPI of about 0.6. Iterations/Sec in the output is CoreMark/MHz. CoreMark
+# checks its list/matrix/state CRCs itself for any iteration count.
+COREMARK_ITERS ?= 20
 COREMARK_SRCS  := $(addprefix $(COREMARK)/,core_list_join.c core_main.c core_matrix.c core_state.c core_util.c) \
                   $(SW_DIR)/coremark_port/core_portme.c
 
